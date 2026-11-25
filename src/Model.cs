@@ -496,6 +496,7 @@ namespace DevTxt.DockApp
         public static readonly string[] Bars = { "dock", "modern", "both" };
         public bool ReplaceTaskbar { get { return Bar == "dock"; } }
         public bool WinKey = true;   // кнопка Windows открывает меню дока (только когда dock.txt вместо панели задач)
+        public bool TopBar = false;  // верхняя полоса, как строка меню на Mac (TopBar.cs); включает сам человек
         public int Size = 48;
         // Виджеты и счётчики: ключ настройки → включено. Порядок — тот, в котором они идут на странице настроек.
         public static readonly string[] WidgetKeys = { "widgetMusic", "widgetCalendar", "widgetWeather", "widgetVolume", "widgetBattery", "widgetClock", "badges" };
@@ -554,6 +555,7 @@ namespace DevTxt.DockApp
                 string bar = Str(s, "bar");
                 Bar = Array.IndexOf(Bars, bar) >= 0 ? bar : Flag(s, "replaceTaskbar", false) ? "dock" : "both";   // прежняя настройка — переключатель
                 WinKey = Flag(s, "winKey", WinKey);
+                TopBar = Flag(s, "topBar", TopBar);
                 foreach (string k in WidgetKeys) Flags[k] = Flag(s, k, DefaultOn(k));
                 if (!Flag(s, IslandMark, false))
                 {
@@ -585,7 +587,7 @@ namespace DevTxt.DockApp
                     if (p.App != null) one["app"] = p.App;
                     pins.Add(one);
                 }
-                var set = HubLink.Msg("autoHide", AutoHide, "magnify", Magnify, "showRunning", ShowRunning, "bin", Bin, "size", Size, "bar", Bar, "winKey", WinKey);
+                var set = HubLink.Msg("autoHide", AutoHide, "magnify", Magnify, "showRunning", ShowRunning, "bin", Bin, "size", Size, "bar", Bar, "winKey", WinKey, "topBar", TopBar);
                 foreach (string k in WidgetKeys) set[k] = Flags[k];
                 set[IslandMark] = true;
                 var d = HubLink.Msg("pins", pins.ToArray(), "settings", set);
@@ -633,7 +635,10 @@ namespace DevTxt.DockApp
                 HubLink.Msg("key", "bar", "type", "choice", "label", "Внизу экрана",
                     "hint", "dock.txt — панель задач Windows прячется, значки трея — в меню дока. Компактная панель Windows — тонкая полоса с часами, разворачивается, когда нужна; дока не видно. С dock.txt компактная панель выключается, даже если её включили в Windows раньше. Когда она включается или выключается, Проводник перезапускается: открытые папки закроются",
                     "value", Bar, "options", new object[] { HubLink.Msg("value", "dock", "label", "dock.txt"), HubLink.Msg("value", "modern", "label", "Компактная панель Windows"), HubLink.Msg("value", "both", "label", "dock.txt и панель Windows") }),
-                HubLink.Msg("key", "winKey", "type", "switch", "label", "Кнопка Windows открывает меню дока", "hint", "Вместо «Пуска» — меню приложений dock.txt. Сочетания вроде Win+E и Win+D работают как обычно. Действует вместе с заменой панели задач", "value", WinKey)
+                HubLink.Msg("key", "winKey", "type", "switch", "label", "Кнопка Windows открывает меню дока", "hint", "Вместо «Пуска» — меню приложений dock.txt. Сочетания вроде Win+E и Win+D работают как обычно. Действует вместе с заменой панели задач", "value", WinKey),
+                HubLink.Msg("key", "topBar", "type", "switch", "label", "Верхняя полоса",
+                    "hint", "Тонкая полоса по верху экрана, как строка меню на Mac: значок core.txt, название программы впереди и её меню, «Окно»; справа — сеть, звук, батарея и часы (из дока они уходят). Посередине — место для острова kapsula.txt. Развёрнутые окна начинаются под ней, в игре на весь экран её нет",
+                    "value", TopBar)
             };
             var items = new object[]
             {
@@ -687,12 +692,12 @@ namespace DevTxt.DockApp
                 Autostart.Set((bool)value);
                 return;
             }
-            else if (key == "autoHide" || key == "magnify" || key == "showRunning" || key == "bin" || key == "winKey" || (key != null && Flags.ContainsKey(key)))
+            else if (key == "autoHide" || key == "magnify" || key == "showRunning" || key == "bin" || key == "winKey" || key == "topBar" || (key != null && Flags.ContainsKey(key)))
             {
                 if (!(value is bool)) throw new Exception("нужно «да» или «нет»");
                 bool on = (bool)value;
                 if (key == "autoHide") AutoHide = on; else if (key == "magnify") Magnify = on; else if (key == "showRunning") ShowRunning = on; else if (key == "bin") Bin = on;
-                else if (key == "winKey") WinKey = on; else Flags[key] = on;
+                else if (key == "winKey") WinKey = on; else if (key == "topBar") TopBar = on; else Flags[key] = on;
             }
             else throw new Exception("такой настройки нет");
             Save();

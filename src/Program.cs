@@ -11,6 +11,8 @@
 //   --bin full|empty|offline  вместе с --demo: что в выдуманной корзине; --hover bin — курсор над баком
 //   --asking N          вместе с --demo: окно значка N просит внимания (под значком оранжевая точка)
 //   --apps              вместе с --shot: нарисовать меню приложений; --query текст — с этим текстом в поиске
+//   --topbar            вместе с --shot: нарисовать верхнюю полосу (данные всегда выдуманные); --hover core|app|window —
+//                       с открытым меню этой кнопки
 //   --selftest          проверить сборку значков из окон, закрепление, увеличение, настройки, виджеты, счётчики, названия и поиск в меню,
 //                       пункты для трея и клавиши core.txt и уход из-под игры на весь экран; код выхода 0 — всё в порядке
 //   --probe [файл]      запуститься по-настоящему, провести по доку выдуманный курсор, записать, что док увидел, и выйти
@@ -62,6 +64,12 @@ namespace DevTxt.DockApp
             Ui.Styles(app.Resources);   // общие подсказки и тонкие полосы прокрутки из kit.txt
             // Выключение, перезагрузка, сон и блокировка из меню приложений работают только в настоящем доке
             Session.Armed = !demo && !headless && !probe && shot == null;
+            // Верхняя полоса — всегда с выдуманными данными: окна, хаб и Windows не трогаются
+            if (shot != null && Array.IndexOf(args, "--topbar") >= 0)
+            {
+                TopBarView.Shot(shot, over);
+                return 0;
+            }
             if (shot != null && Array.IndexOf(args, "--apps") >= 0)
             {
                 // Меню приложений: выдуманный список или настоящий, собранный прямо сейчас; закреплённые — выдуманные
@@ -96,12 +104,12 @@ namespace DevTxt.DockApp
             // Прошлый запуск не вернул панель задач (упал или его закрыли силой), а замена выключена — возвращаем сразу.
             // И не отдал своё место внизу экрана — отдаём за него (своё займём заново, когда окно появится).
             if (!demo && !headless && shot == null && !store.ReplaceTaskbar) TaskbarSwap.Recover(store.Dir);
-            if (!demo && !headless && shot == null) AppBar.Recover(store.Dir);
+            if (!demo && !headless && shot == null) { AppBar.Recover(store.Dir); TopAppBar.Recover(store.Dir); }
             if (!demo && !headless && shot == null)
             {
-                // Док падает или сеанс кончается: место внизу экрана освобождается раньше, чем возвращается панель задач
-                AppDomain.CurrentDomain.UnhandledException += delegate { WinKey.Stop(); AppBar.Remove(); TaskbarSwap.Give(store.Dir); };
-                app.SessionEnding += delegate { WinKey.Stop(); AppBar.Remove(); TaskbarSwap.Give(store.Dir); };
+                // Док падает или сеанс кончается: место внизу и вверху экрана освобождается раньше, чем возвращается панель задач
+                AppDomain.CurrentDomain.UnhandledException += delegate { WinKey.Stop(); TopAppBar.Remove(); AppBar.Remove(); TaskbarSwap.Give(store.Dir); };
+                app.SessionEnding += delegate { WinKey.Stop(); TopAppBar.Remove(); AppBar.Remove(); TaskbarSwap.Give(store.Dir); };
             }
             var w = new DockWindow(demo, store, headless, Array.IndexOf(args, "--nohub") < 0);
             if (demo && Arg(args, "--bin") != null) w.DemoBin(Arg(args, "--bin"));
@@ -418,9 +426,12 @@ namespace DevTxt.DockApp
             Check(list != null && list.Length == 6, "the first group has six settings");
             var tgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[1] : null;
             var tlist = tgroup != null ? tgroup["items"] as object[] : null;
-            Check(tgroup != null && (string)tgroup["title"] == "Панель задач" && tlist != null && tlist.Length == 2
+            Check(tgroup != null && (string)tgroup["title"] == "Панель задач" && tlist != null && tlist.Length == 3
                 && (string)((Dictionary<string, object>)tlist[0])["key"] == "bar" && (string)((Dictionary<string, object>)tlist[0])["value"] == "both" && (string)((Dictionary<string, object>)tlist[0])["type"] == "choice"
                 && (string)((Dictionary<string, object>)tlist[1])["key"] == "winKey", "the second group is «Панель задач»: the replacement is off until asked for, then the Windows key");
+            var top = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[2] : null;
+            Check(top != null && (string)top["key"] == "topBar" && (string)top["type"] == "switch" && (string)top["label"] == "Верхняя полоса" && top["value"] is bool && !(bool)top["value"] && !top.ContainsKey("section"),
+                "…and «Верхняя полоса», a switch that is off until the person turns it on");
             var wgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[2] : null;
             var wlist = wgroup != null ? wgroup["items"] as object[] : null;
             Check(wgroup != null && (string)wgroup["title"] == "Виджеты" && wlist != null && wlist.Length == 7, "the third group is «Виджеты» with six widgets and the unread counters");
@@ -491,12 +502,91 @@ namespace DevTxt.DockApp
             Check(refused && Autostart.IsOn(), "the autostart switch does not take text");
             s.Apply("autostart", false);
             Check(!Autostart.IsOn() && !FirstItem(s, "autostart"), "…and off again");
+            s.Apply("topBar", true);
+            Check(s.TopBar, "settings.set topBar=true turns the top bar on");
+            refused = false;
+            try { s.Apply("topBar", "yes"); } catch { refused = true; }
+            Check(refused && s.TopBar, "the top bar switch does not take text");
+            s.Apply("topBar", false);
             More();
+            TopBarChecks();
             var apps = DockHub.Apps(items);
             Check(apps.Length == 5 && (string)((Dictionary<string, object>)apps[0])["name"] == "Notes" && (bool)((Dictionary<string, object>)apps[0])["running"] && !(bool)((Dictionary<string, object>)apps[2])["running"], "dock.apps lists name, path and running");
 
             Console.WriteLine(failed == 0 ? "all passed" : failed + " failed");
             return failed == 0 ? 0 : 1;
+        }
+
+        // Верхняя полоса: место у Windows, вырез под остров, меню, разделы из хаба, что уходит из дока
+        static void TopBarChecks()
+        {
+            Check(!TopBarRules.Wanted(false, true) && !TopBarRules.Wanted(true, false) && TopBarRules.Wanted(true, true), "the top bar exists only in a real dock and only when it is switched on (never in --shot, --demo, --headless)");
+            Check(!new Store(null).TopBar, "the top bar is off by default");
+            Check(TopBarRules.Height(1) == 26 && TopBarRules.Height(1.5) == 39 && TopBarRules.Height(1.25) == 33 && TopBarRules.Height(double.NaN) == 26, "26 points tall, in screen pixels rounded up for the display scale");
+            PxRect mon = new PxRect(0, 0, 1920, 1080), left = new PxRect(-2560, -200, 0, 1240);
+            Check(TopBarRules.Propose(mon, 39).Same(new PxRect(0, 0, 1920, 39)) && TopBarRules.Propose(left, 26).Same(new PxRect(-2560, -200, 0, -174)), "asks Windows for a band along the top of the monitor, full width, in that monitor's own coordinates");
+            Check(TopBarRules.Settle(new PxRect(0, 30, 1920, 69), mon, 39).Same(new PxRect(0, 30, 1920, 69)), "Windows may push it under another top bar: the height stays ours, from the top it gave");
+            Check(TopBarRules.Settle(new PxRect(0, -50, 1920, 0), mon, 39).Same(new PxRect(0, 0, 1920, 39)) && TopBarRules.Settle(new PxRect(500, 0, 400, 39), mon, 39).Same(new PxRect(0, 0, 1920, 39)), "never above the monitor, and a nonsense width falls back to the whole monitor");
+            Check(TopBarRules.Island(null, 200) == 200 && TopBarRules.Island(Parse("{\"width\":236,\"expanded\":false}"), 200) == 236 && TopBarRules.Island(Parse("{\"width\":\"wide\"}"), 210) == 210, "kapsula.island gives the notch width; no state or a bad one keeps what was there (200 by default)");
+            Check(TopBarRules.Island(Parse("{\"width\":420,\"expanded\":true}"), 236) == 236 && TopBarRules.Island(Parse("{\"width\":240}"), 200) == 240, "an expanded island is only for a moment: the notch keeps its resting width");
+            Check(TopBarRules.Notch(200, 1440) == 200 && TopBarRules.Notch(10, 1440) == TopBarRules.IslandMin && TopBarRules.Notch(5000, 1000) == 600 && TopBarRules.Notch(double.NaN, 1440) == 200, "the notch is kept between 60 points and 60 % of the bar");
+            Check(TopBarRules.Clock(new DateTime(2026, 11, 25, 14, 5, 0)) == "Ср 25 нояб. 14:05" && TopBarRules.Clock(new DateTime(2026, 5, 3, 9, 0, 0)) == "Вс 3 мая 09:00", "the clock reads like a Mac menu bar: «Ср 25 нояб. 14:05»");
+            Check(TopBarRules.DockShows("widgetClock", false) && !TopBarRules.DockShows("widgetClock", true) && !TopBarRules.DockShows("widgetVolume", true) && !TopBarRules.DockShows("widgetBattery", true)
+                && TopBarRules.DockShows("widgetMusic", true) && TopBarRules.DockShows("badges", true), "with the top bar on, the clock, volume and battery move out of the dock; the rest stays");
+            var st = new Store(null);
+            Func<string, bool> on = delegate(string k) { return st.On(k) && TopBarRules.DockShows(k, true); };
+            Check(WidgetList.Visible(on, false, false, false, true, true).Count == 0 && string.Join(",", WidgetList.Visible(st.On, false, false, false, true, true).ToArray()) == "volume,battery,clock", "…so the dock shows none of them; without the bar it shows all three as before");
+            string topics = string.Join(" ", TopBarRules.Topics());
+            Check(topics.StartsWith("kapsula.island ") && topics.Contains("maska.menu") && topics.Contains("arkada.menu") && topics.Contains("metla.menu"), "the dock listens to kapsula.island and every family app's <app>.menu (the hub has no «*.menu» pattern), got " + topics);
+
+            // Разделы меню из хаба — как в hub/PROTOCOL.md
+            MenuSection maska = TopBarRules.Section(Parse("{\"processes\":[\"Discord\",\"DiscordPTB.exe\",\"\"],\"items\":[{\"key\":\"-\"},{\"key\":\"theme\",\"label\":\"Тема «Острова»\",\"check\":true},{\"key\":\"plugins\",\"label\":\"Плагины…\"},{\"key\":\"-\"},{\"key\":\"-\"},{\"key\":\"off\",\"label\":\"Выключить Maska\",\"danger\":true},{\"key\":\"x\",\"label\":\"Нельзя\",\"enabled\":false},{\"key\":\"-\"}]}"), "maska");
+            Check(maska != null && maska.Title == "maska.txt" && maska.Processes.Count == 2 && maska.Processes[1] == "DiscordPTB", "a section knows its app and its processes (without .exe, empty ones dropped)");
+            Check(maska != null && maska.Items.Count == 5 && !maska.Items[0].Line && maska.Items[2].Line && !maska.Items[4].Line, "lines: none at the start or end, never two in a row");
+            Check(maska != null && maska.Items[0].Check && maska.Items[0].Act == "menu:maska:theme" && maska.Items[3].Confirm != null && maska.Items[1].Confirm == null && !maska.Items[4].Enabled && maska.Items[0].Enabled, "check marks, danger (second press) and disabled items come through");
+            string app, key;
+            Check(TopBarRules.HubAct("menu:maska:theme", out app, out key) && app == "maska" && key == "theme" && !TopBarRules.HubAct("hide", out app, out key) && !TopBarRules.HubAct("menu::x", out app, out key), "a hub item sends menu.run with its key to its own app");
+            var many = new List<object>();
+            for (int i = 0; i < 12; i++) many.Add(HubLink.Msg("key", "k" + i, "label", new string('я', 60)));
+            MenuSection big = TopBarRules.Section(HubLink.Msg("processes", new object[] { "Metla" }, "items", many.ToArray()), "metla");
+            Check(big != null && big.Items.Count == TopBarRules.MaxHubItems && big.Items[0].Label.Length == TopBarRules.MaxLabel && big.Items[0].Label.EndsWith("…"), "no more than eight items, long labels cut with «…»");
+            Check(TopBarRules.Section(null, "maska") == null && TopBarRules.Section(Parse("{\"processes\":[],\"items\":[{\"key\":\"a\",\"label\":\"A\"}]}"), "maska") == null && TopBarRules.Section(Parse("{\"processes\":[\"X\"],\"items\":[{\"key\":\"-\"}]}"), "maska") == null, "no state, no processes or no items — no section");
+            MenuSection arkada = TopBarRules.Section(Parse("{\"processes\":[\"discord\"],\"items\":[{\"key\":\"a\",\"label\":\"A\"}]}"), "arkada");
+            var secs = new List<MenuSection> { maska, arkada };
+            Check(TopBarRules.For(secs, "DISCORD") == arkada && TopBarRules.For(secs, "DiscordPTB") == maska && TopBarRules.For(secs, "notepad") == null && TopBarRules.For(secs, "") == null, "the section is picked by the foreground process, without case; two claims — the first app by name");
+
+            // Меню
+            List<BarRow> core = TopBarRules.CoreRows(false, true);
+            string acts = "";
+            foreach (BarRow r in core) acts += (r.Line ? "-" : r.Act) + " ";
+            Check(acts == "apps metla - settings taskmgr - session:lock session:sleep session:restart session:shutdown ", "the core.txt menu: dev.txt apps, cleanup, Windows settings, task manager, lock, sleep, restart, shut down; got " + acts);
+            Check(!core[0].Enabled && core[1].Enabled && !TopBarRules.CoreRows(true, false)[1].Enabled, "«Приложения dev.txt…» needs core.txt, «Уборка компьютера…» needs metla.txt online");
+            Check(core[8].Confirm == "Точно перезагрузить?" && core[9].Confirm == "Точно выключить?" && core[6].Confirm == null && core[7].Confirm == null, "restart and shut down need a second press, as in the dock's apps menu; lock and sleep do not");
+            var full = new BarApp { Name = "Notes", CanNew = true, CanReveal = true, CanPin = true, HasWindows = true, CanKill = true };
+            List<BarRow> rows = TopBarRules.AppRows(full, maska);
+            acts = "";
+            foreach (BarRow r in rows) acts += (r.Line ? "-" : r.Caption ? "[" + r.Label + "]" : r.Act) + " ";
+            Check(acts == "new reveal pin - [maska.txt] menu:maska:theme menu:maska:plugins - menu:maska:off menu:maska:x - hide close kill ", "the app menu: new window, show in folder, pin, then the app's own section, then hide, close all, force quit; got " + acts);
+            Check(rows[rows.Count - 1].Confirm == "Точно завершить?" && rows[2].Label == "Закрепить в доке", "force quit asks twice");
+            full.Pinned = true;
+            Check(TopBarRules.AppRows(full, null)[2].Label == "Открепить" && TopBarRules.AppRows(full, null).Count == 7, "pinned — «Открепить»; without a hub section only the common items");
+            List<BarRow> none = TopBarRules.AppRows(new BarApp(), null);
+            Check(!none[0].Enabled && !none[1].Enabled && !none[2].Enabled && !none[4].Enabled && !none[5].Enabled && !none[6].Enabled, "nothing usable ahead (the desktop) — every common item is disabled");
+            List<BarRow> win = TopBarRules.WindowRows(true, false, true, 1);
+            acts = "";
+            foreach (BarRow r in win) acts += (r.Line ? "-" : r.Act) + " ";
+            Check(acts == "min max left right topmost - all ", "the window menu: minimize, maximize, halves, always on top, all windows; got " + acts);
+            Check(win[4].Check && TopBarRules.WindowRows(true, true, false, 2)[1].Act == "restore" && TopBarRules.WindowRows(true, true, false, 2)[5].Act == "monitor", "a check mark when on top; maximized — «Восстановить»; two monitors — «На другой монитор»");
+            List<BarRow> nowin = TopBarRules.WindowRows(false, false, false, 2);
+            Check(!nowin[0].Enabled && !nowin[4].Check && !nowin[5].Enabled && nowin[nowin.Count - 1].Enabled, "no window ahead — only «Все окна» works");
+            Check(TopBarRules.Half(new PxRect(0, 26, 1920, 1040), true).Same(new PxRect(0, 26, 960, 1040)) && TopBarRules.Half(new PxRect(0, 26, 1921, 1040), false).Same(new PxRect(960, 26, 1921, 1040)), "left and right halves of the work area (under the top bar)");
+            Check(TopBarRules.Moved(new PxRect(100, 80, 900, 680), new PxRect(0, 0, 1920, 1040), new PxRect(1920, 0, 3200, 1000)).Same(new PxRect(2020, 80, 2820, 680))
+                && TopBarRules.Moved(new PxRect(1500, 0, 3000, 900), new PxRect(0, 0, 3440, 1400), new PxRect(-1280, 0, 0, 1000)).Same(new PxRect(-1280, 0, 0, 900)), "to another monitor: same offset from its corner, no bigger than it");
+            Check(TopBarRules.Next(3, 2) == 0 && TopBarRules.Next(2, -1) == 1 && TopBarRules.Next(0, 0) == -1, "the next monitor goes round");
+            Check(TopBarRules.Cells(0, 9) == 0 && TopBarRules.Cells(1, 9) == 1 && TopBarRules.Cells(50, 9) == 5 && TopBarRules.Cells(100, 9) == 9 && TopBarRules.Cells(140, 9) == 9, "battery cells: at least one while there is charge");
+            Check(Near(TopBarRules.Pixel(1), 1) && Near(TopBarRules.Pixel(1.5) * 1.5, 2) && Near(TopBarRules.Pixel(2) * 2, 3), "icon pixels are whole screen pixels");
+            Check(TopBarRules.NetTip(false, true) == "Нет подключения к сети" && TopBarRules.NetTip(true, true) == "Wi-Fi: подключено", "network tips");
+            Check(!TopAppBar.Registered, "a self-test never registers the top bar with Windows");
         }
 
         // Значение переключателя из первой группы описания

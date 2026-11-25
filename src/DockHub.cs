@@ -3,6 +3,8 @@
 // принимает оттуда изменения настроек и общий вид: «Меньше движения» для всех приложений разом.
 // От kapsula.txt через хаб приходят музыка, погода, календарь и счётчики непрочитанного; ей же уходят кнопки музыки.
 // От metla.txt — что лежит в корзине (metla.bin); ей — пункты меню бака (bin.open, show с page bin, scan, startup).
+// Верхней полосе (TopBar.cs): от kapsula.txt — где остров (kapsula.island), от наших приложений — свои пункты меню
+// (<app>.menu); им — menu.run с ключом пункта.
 // Семья (Family.cs): от core.txt — core.family («Не беспокоить», игра на весь экран), ему — пункты дока для общего
 // трея (dock.tray, команда tray.run) и горячие клавиши (dock.keys).
 // core.txt может быть не запущен — это нормально: док работает сам по себе, а HubLink тихо пробует снова.
@@ -37,7 +39,10 @@ namespace DevTxt.DockApp
             this.window = window;
             this.store = store;
             link = new HubLink("dock", "Dock", Program.VersionText, TestPort > 0 ? TestPort : HubLink.DefaultPort);
-            link.Topics = new string[] { "hub.theme", "kapsula.media", "kapsula.weather", "kapsula.calendar", "kapsula.unread", "metla.bin" };
+            // Для верхней полосы ещё kapsula.island и <app>.menu наших приложений (TopBarRules.Topics)
+            var topics = new List<string> { "hub.theme", "kapsula.media", "kapsula.weather", "kapsula.calendar", "kapsula.unread", "metla.bin" };
+            topics.AddRange(TopBarRules.Topics());
+            link.Topics = topics.ToArray();
             link.Commands = TestHook ? new string[] { "settings.set", "test.act", "test.state", "test.shell", "test.quit" } : new string[] { "settings.set" };
             link.OnCommand = Command;
             link.OnState = delegate(string topic, object data, string from)
@@ -49,7 +54,7 @@ namespace DevTxt.DockApp
                     bool on = theme != null && theme.TryGetValue("reducedMotion", out reduced) && reduced is bool && (bool)reduced;
                     window.Dispatcher.BeginInvoke(new Action(delegate { Ui.ForceReducedMotion = on; }));
                 }
-                else if (topic != null && (topic.StartsWith("kapsula.") || topic == "metla.bin"))
+                else if (topic != null && (topic.StartsWith("kapsula.") || topic == "metla.bin" || topic.EndsWith(".menu")))
                     window.Dispatcher.BeginInvoke(new Action(delegate { window.HubState(topic, data); }));
             };
             // Хаб пропал — он уже не скажет, что состояний Kapsula больше нет
@@ -106,6 +111,9 @@ namespace DevTxt.DockApp
 
         // Корзина: bin.open — открыть её в проводнике; show с page — страница metla.txt (bin, scan, startup)
         public void Metla(string command, Dictionary<string, object> args) { link.Command("metla", command, args); }
+
+        // Верхняя полоса: просьба приложению to (menu.run с key, show у core.txt и metla.txt, переключатель smena.txt)
+        public void Send(string to, string command, Dictionary<string, object> args) { link.Command(to, command, args); }
 
         // Состояние уходит целиком и только когда изменилось (или если просили обязательно)
         public void PublishSettings(bool always)

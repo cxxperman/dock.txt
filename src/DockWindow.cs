@@ -145,6 +145,12 @@ namespace DevTxt.DockApp
         bool binInstalled, binDropHot, binShown;
         string binKey = "";
 
+        // Верхняя полоса (TopBar.cs): её окно (null — выключена или док не настоящий), ширина острова kapsula.txt
+        // (kapsula.island) и разделы меню, которые прислали наши приложения (<app>.menu)
+        TopBarWindow topBar;
+        double island = TopBarRules.IslandDefault;
+        readonly Dictionary<string, MenuSection> menus = new Dictionary<string, MenuSection>();
+
         // Увеличение: одна пружина от 0 (покой) до 1 (курсор над доком). Сами значки идут за курсором без задержки.
         double amount, velocity, cursorU, lastU = double.NaN, lastAmount = double.NaN;
         bool looping, inside, menuOpen, hidden, fullscreen, away, moving;
@@ -260,6 +266,7 @@ namespace DevTxt.DockApp
                     try
                     {
                         glass = new GlassBackdrop();
+                        glass.CloseAsked = delegate { if (!ended) Quit(); };   // taskkill без /F: подложку не закрываем, а выходим как обычно
                         new WindowInteropHelper(this).Owner = glass.Handle;
                     }
                     catch { glass = null; }
@@ -318,7 +325,7 @@ namespace DevTxt.DockApp
                 {
                     if (volPending) return;
                     volPending = true;
-                    Dispatcher.BeginInvoke(new Action(delegate { volPending = false; if (!ended && ReadVolume()) Rebuild(); }));
+                    Dispatcher.BeginInvoke(new Action(delegate { volPending = false; if (!ended && ReadVolume()) { Rebuild(); PushTopBar(); } }));
                 });
                 ReadVolume();
                 battery = Power.Read();
@@ -346,8 +353,55 @@ namespace DevTxt.DockApp
                 // Впереди стало другое окно — узнаём сразу, а не через секунду
                 if (!headless) Win.WatchForeground(ForegroundChanged);
                 AppCatalog.Refresh(null);   // список для меню приложений собирается заранее, в фоне
+                // Верхняя полоса, если её включили: часы, громкость и батарея тогда уходят из дока в неё
+                SyncTopBar();
+                if (topBar != null) Rebuild();
             }
         }
+
+        // ───────── Верхняя полоса ─────────
+        // Есть, пока включена в настройках, и только у настоящего дока (не снимок, не --demo, не --headless)
+        void SyncTopBar()
+        {
+            bool want = TopBarRules.Wanted(!demo && !headless && !ended, store.TopBar);
+            if (want && topBar == null)
+            {
+                var bar = new TopBarWindow(this, store, hub);
+                topBar = bar;
+                bar.Closed += delegate { if (topBar == bar) topBar = null; };
+                PushTopBar();
+                bar.Show();
+            }
+            else if (!want && topBar != null)
+            {
+                TopBarWindow bar = topBar;
+                topBar = null;
+                bar.Dismiss();   // место сверху отдаётся при закрытии
+            }
+            if (topBar != null) topBar.SetAway(fullscreen);
+        }
+
+        // Что показать на полосе: звук, батарея, остров, разделы меню из хаба (программу впереди она смотрит сама)
+        void PushTopBar()
+        {
+            if (topBar == null || ended) return;
+            topBar.Feed(hasVolume, volLevel, volMuted, battery, island, menus);
+        }
+
+        // Пока полоса есть, часы, громкость и батарея — в ней, а не в доке
+        bool WidgetOn(string key) { return store.On(key) && TopBarRules.DockShows(key, topBar != null); }
+
+        // Для полосы: значок дока с этим окном (null — такого нет: программа не закреплена и запущенные не показываются)
+        internal DockItem ItemOf(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return null;
+            return items.Find(delegate(DockItem i) { return i.Windows.Contains(hwnd); });
+        }
+
+        internal void BarWheel(int delta) { VolumeWheel(delta); }
+        internal void BarMute() { VolumeMute(); }
+        internal void BarGame() { if (!ended) SyncGame(); }
+        internal void BarPinned() { SettingsChanged(); }
 
         internal bool Demoing { get { return demo; } }
 
@@ -438,7 +492,10 @@ namespace DevTxt.DockApp
             if (glass != null) glass.Hide();
             Win.Unwatch();
             if (shellOn) { Win.UnwatchShell(me); shellOn = false; }
-            // Док уходит — его место у Windows освобождается, панель задач и кнопка Windows возвращаются такими, какими были
+            // Док уходит — его место у Windows освобождается, панель задач и кнопка Windows возвращаются такими, какими были;
+            // верхняя полоса закрывается и тоже отдаёт своё место
+            if (topBar != null) { TopBarWindow bar = topBar; topBar = null; try { bar.Dismiss(); } catch { } }
+            TopAppBar.Remove();
             WinKey.Stop();
             AppBar.Remove();
             if (!demo && !headless) TaskbarSwap.Give(store.Dir);
@@ -481,6 +538,7 @@ namespace DevTxt.DockApp
                 bool metla = BinRules.MetlaInstalled;
                 if (metla != binInstalled) { binInstalled = metla; widgetsDirty = true; }
             }
+            PushTopBar();   // часы, батарея и окно впереди на верхней полосе
             bool due = !shellOn || clock.ElapsedMilliseconds - lastCollect >= FallbackMs;
             if (due || widgetsDirty || SystemParameters.WorkArea != work) { Refresh(); return; }
             if (fg != was) { attention.Clear(fg); SyncDots(); }
@@ -543,6 +601,7 @@ namespace DevTxt.DockApp
                 fg = Win.Foreground();
                 attention.Clear(fg);
                 SyncDots();
+                PushTopBar();
             }));
         }
 
@@ -648,7 +707,7 @@ namespace DevTxt.DockApp
             double to = VolumeMath.Wheel(volLevel, volMuted, delta, out muted);
             audio.Set(to);
             if (muted != volMuted) audio.Mute(muted);
-            if (ReadVolume()) Rebuild();
+            if (ReadVolume()) { Rebuild(); PushTopBar(); }
         }
 
         // Средняя кнопка на виджете громкости: звук выключается и включается
@@ -656,7 +715,7 @@ namespace DevTxt.DockApp
         {
             if (demo || audio == null || !hasVolume) return;
             audio.Mute(!volMuted);
-            if (ReadVolume()) Rebuild();
+            if (ReadVolume()) { Rebuild(); PushTopBar(); }
         }
 
         // Состояние от kapsula.txt из хаба. data == null — состояния больше нет: виджет уходит.
@@ -667,6 +726,16 @@ namespace DevTxt.DockApp
             if (!hubRaw.TryGetValue(topic, out was)) was = "";
             if (was == raw) return;
             hubRaw[topic] = raw;
+            // Для верхней полосы: где остров kapsula.txt и разделы меню наших приложений — док от них не меняется
+            if (topic == TopBarRules.IslandTopic) { island = TopBarRules.Island(data, island); PushTopBar(); return; }
+            if (topic.EndsWith(".menu"))
+            {
+                string app = topic.Substring(0, topic.Length - 5);
+                MenuSection section = TopBarRules.Section(data, app);
+                if (section == null) menus.Remove(app); else menus[app] = section;
+                PushTopBar();
+                return;
+            }
             if (topic == "kapsula.media") media = MediaInfo.From(data);
             else if (topic == "kapsula.weather") weather = WeatherInfo.From(data);
             else if (topic == "kapsula.calendar") calendar = CalendarInfo.From(data);
@@ -682,7 +751,10 @@ namespace DevTxt.DockApp
             if (ended || hubRaw.Count == 0) return;
             hubRaw.Clear();
             media = null; weather = null; calendar = null; unread = null; bin = null;
+            island = TopBarRules.IslandDefault;
+            menus.Clear();
             Rebuild();
+            PushTopBar();
         }
 
         // ───────── Семья dev.txt ─────────
@@ -708,6 +780,7 @@ namespace DevTxt.DockApp
             if (full == fullscreen) return;
             fullscreen = full;
             SyncAway();
+            if (topBar != null) topBar.SetAway(fullscreen);   // верхней полосы в игре тоже нет — по тому же правилу
         }
 
         // core.family или список приложений в хабе поменялись, связь с core.txt пропала (тогда снова своя проверка)
@@ -717,6 +790,7 @@ namespace DevTxt.DockApp
             SyncGame();
             // metla.txt подключилась или ушла — у бака другие пункты меню, а может, он сам появился или ушёл
             if (BinKey() != binKey) Rebuild();
+            PushTopBar();
         }
 
         // «Не беспокоить» в core.txt: док не привлекает внимание движением (счётчики остаются, только не выскакивают)
@@ -738,7 +812,8 @@ namespace DevTxt.DockApp
             return HubLink.Msg("fullscreen", fullscreen, "away", away, "local", FullScreen.Ahead(), "screen", Win.OnDockScreen(Win.Foreground()),
                 "coreOnline", hub != null && hub.CoreOnline, "coreGame", hub != null && hub.Game, "quiet", Quiet,
                 "autoHide", store.AutoHide, "taskbarTaken", TaskbarSwap.Active, "winKeyHooked", WinKey.Installed, "winDigits", WinKey.Digits, "bin", BinState(),
-                "appBar", AppBarState(), "edgeDwellMs", EdgeReveal.DwellMs, "shellHook", shellOn, "fallbackMs", FallbackMs, "attention", AttentionState());
+                "appBar", AppBarState(), "edgeDwellMs", EdgeReveal.DwellMs, "shellHook", shellOn, "fallbackMs", FallbackMs, "attention", AttentionState(),
+                "topBar", topBar != null ? topBar.TestState() : HubLink.Msg("on", false, "setting", store.TopBar, "registered", TopAppBar.Registered));
         }
 
         // Для test.state: занял бы док место у Windows (wanted — будь он на экране), занял ли (без окна — никогда), сколько
@@ -1053,6 +1128,7 @@ namespace DevTxt.DockApp
         // Настройку поменяли (в core.txt или в меню)
         internal void SettingsChanged()
         {
+            SyncTopBar();   // раньше Rebuild: с полосой часы, громкость и батарея уходят из дока
             if (!demo) items = Collect();
             Rebuild();
             ApplyAutoHide();
@@ -1395,7 +1471,7 @@ namespace DevTxt.DockApp
             bool split = items.Exists(delegate(DockItem i) { return i.Pinned; }) && items.Exists(delegate(DockItem i) { return !i.Pinned; });
 
             DateTime now = Today;
-            List<string> ids = WidgetList.Visible(store.On, media != null, calendar != null && calendar.Remaining(now.Hour * 60 + now.Minute).Count > 0, weather != null, hasVolume, battery.Has);
+            List<string> ids = WidgetList.Visible(WidgetOn, media != null, calendar != null && calendar.Remaining(now.Hour * 60 + now.Minute).Count > 0, weather != null, hasVolume, battery.Has);
 
             // Не помещается — сначала короче надписи виджетов, потом виджеты уходят по одному слева, потом уменьшаются значки
             double room = work.Width - 2 * PadH - 2 * 24, want = store.Size;
@@ -2460,6 +2536,7 @@ namespace DevTxt.DockApp
             // С core.txt этот переключатель — на его странице «Общие» → «Запуск и обновления»; без него — здесь
             if (!online) menu.Item("Запускать вместе с Windows", Autostart.IsOn(), delegate { Autostart.Set(!Autostart.IsOn()); SettingsChanged(); });
             menu.Item("Вместо панели задач Windows", store.ReplaceTaskbar, delegate { store.Bar = store.ReplaceTaskbar ? "both" : "dock"; store.Save(); SettingsChanged(); });
+            menu.Item("Верхняя полоса", store.TopBar, delegate { store.TopBar = !store.TopBar; store.Save(); SettingsChanged(); });
             // Значки трея живут в панели задач Windows: показываем её ненадолго, сама спрячется, когда курсор уйдёт
             if (TaskbarSwap.Active) menu.Item("Значки в трее", false, delegate { TaskbarSwap.Peek(); });
             // Настройки дока живут в core.txt: открываем его на странице дока, а если его нет — предлагаем скачать

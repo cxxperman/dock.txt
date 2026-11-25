@@ -23,9 +23,9 @@ namespace DevTxt.DockApp
         const int WS_POPUP = unchecked((int)0x80000000);
         const int WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
         const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200;
-        const int SW_HIDE = 0, SW_SHOWNOACTIVATE = 4, WM_NCHITTEST = 0x84, HTTRANSPARENT = -1, WM_MOUSEACTIVATE = 0x21, MA_NOACTIVATE = 3;
+        const int SW_HIDE = 0, SW_SHOWNOACTIVATE = 4, WM_NCHITTEST = 0x84, HTTRANSPARENT = -1, WM_MOUSEACTIVATE = 0x21, MA_NOACTIVATE = 3, WM_CLOSE = 0x10;
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-        const int DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2;
+        const int DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1, DWMWCP_ROUND = 2;
         const int WCA_ACCENT_POLICY = 19, ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
 
         readonly HwndSource source;
@@ -34,11 +34,20 @@ namespace DevTxt.DockApp
 
         public IntPtr Handle { get { return source.Handle; } }
 
-        public GlassBackdrop()
+        // Подложку попросили закрыться (WM_CLOSE): что сделать вместо этого
+        public Action CloseAsked;
+
+        public GlassBackdrop() : this(true, IntPtr.Zero) { }
+
+        // round — скруглять углы, как у полосы дока (у верхней полосы во всю ширину экрана — нет).
+        // owner — окно-владелец: Windows держит подложку над ним. У верхней полосы две подложки по бокам острова:
+        // правая принадлежит левой, а полоса — правой, и обе остаются под полосой (TopBar.cs).
+        public GlassBackdrop(bool round, IntPtr owner)
         {
             var p = new HwndSourceParameters("dock.txt glass")
             {
                 WindowStyle = WS_POPUP,
+                ParentWindow = owner,
                 ExtendedWindowStyle = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 PositionX = -32000, PositionY = -32000, Width = 1, Height = 1,
                 // Прозрачное (layered) окно: без своего содержимого Windows закрашивает подложку чёрным, а сквозь
@@ -52,6 +61,16 @@ namespace DevTxt.DockApp
             {
                 if (msg == WM_NCHITTEST) { handled = true; return new IntPtr(HTTRANSPARENT); }
                 if (msg == WM_MOUSEACTIVATE) { handled = true; return new IntPtr(MA_NOACTIVATE); }
+                // Подложку саму не закрываем: она владелец окна дока или полосы, и Windows уничтожила бы его вместе с ней,
+                // минуя его закрытие. А taskkill без /F шлёт WM_CLOSE как раз ей (окно над ней — подчинённое), поэтому
+                // просьбу закрыться передаём хозяину (CloseAsked) — обычно это выход дока.
+                if (msg == WM_CLOSE)
+                {
+                    handled = true;
+                    Action ask = CloseAsked;
+                    if (ask != null) System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(ask);
+                    return IntPtr.Zero;
+                }
                 return IntPtr.Zero;
             });
             // Акрил без флага своей тонировки: с ним (флаг 2) Windows 11 рисует подложку почти непрозрачной, и полоса
@@ -70,8 +89,8 @@ namespace DevTxt.DockApp
             finally { Marshal.FreeHGlobal(data); }
             // Форма: скругление окон Windows 11 — те же 8 точек, что у полосы (Tokens.Radius.Block). Область окна
             // (SetWindowRgn) прозрачное окно с акрилом не слушает — проверено: углы торчали из-под полосы.
-            int round = DWMWCP_ROUND;
-            DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, 4);
+            int corner = round ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
+            DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, 4);
         }
 
         // Ставит подложку на экран, в точках экрана: видимая часть полосы (её низ может уйти за край окна дока).
