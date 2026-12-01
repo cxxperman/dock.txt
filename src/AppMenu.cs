@@ -193,7 +193,7 @@ namespace DevTxt.DockApp
             public int Index = -1;   // место в показанном; −1 — спрятана
         }
 
-        // desktop — подложить под затемнение тёмный фон со свечением: для снимка, где за окном ничего нет
+        // desktop — подложить под затемнение выдуманные обои (DemoLook): для снимка, где за окном ничего нет
         // pinned — закреплённые в доке, по порядку (может быть пустым)
         public AppMenuView(double w, double h, List<AppEntry> apps, List<AppEntry> pinned, bool desktop)
         {
@@ -204,8 +204,7 @@ namespace DevTxt.DockApp
             Root = new Grid { Width = w, Height = h, Background = Brushes.Transparent, ClipToBounds = true };
             if (desktop)
             {
-                Root.Children.Add(new Rectangle { Fill = Ui.Bg });
-                Root.Children.Add(Ui.Backdrop(w, h));
+                Root.Children.Add(DemoLook.Wallpaper());   // те же выдуманные обои, что под доком в снимках
             }
             Root.Children.Add(new Rectangle { Fill = Ui.Solid(Ui.Alpha(Tokens.Dark.Bg, Dim)) });
             Canvas glow = Ui.Backdrop(w, h);
@@ -299,12 +298,8 @@ namespace DevTxt.DockApp
             return t;
         }
 
-        static int TintOf(string name)
-        {
-            int sum = 0;
-            foreach (char c in name) sum += c;
-            return sum;
-        }
+        // Цвет плитки без значка — тот же, что у этой программы в доке и на верхней полосе (DemoLook)
+        static int TintOf(string name) { return DemoLook.Tint(name); }
 
         // Ячейка программы: та же, что в прошлый раз, или новая
         Cell CellFor(AppEntry entry, bool pin)

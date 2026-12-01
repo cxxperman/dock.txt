@@ -18,7 +18,8 @@ namespace DevTxt.DockApp
         [DllImport("shell32.dll")] static extern IntPtr SHAppBarMessage(uint msg, ref APPBARDATA data);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
-        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int cmd);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);   // без ожидания: занятый Проводник не должен останавливать док
+        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
         [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
@@ -36,16 +37,17 @@ namespace DevTxt.DockApp
 
         static string Marker(string dir) { return dir == null ? null : Path.Combine(dir, "taskbar.txt"); }
 
-        static IntPtr Bar() { return FindWindow("Shell_TrayWnd", null); }
+        // Панель Проводника, а не окно трея самого дока (TrayHost.cs — тоже «Shell_TrayWnd», и оно стоит первым)
+        static IntPtr Bar() { return TrayHost.ExplorerTray(); }
 
         static void ShowAll(bool show)
         {
             IntPtr main = Bar();
-            if (main != IntPtr.Zero && IsWindowVisible(main) != show) ShowWindow(main, show ? 5 : 0);   // SW_SHOW / SW_HIDE
+            if (main != IntPtr.Zero && IsWindowVisible(main) != show) ShowWindowAsync(main, show ? 5 : 0);   // SW_SHOW / SW_HIDE
             // Панели задач на других мониторах
             IntPtr other = IntPtr.Zero;
             while ((other = FindWindowEx(IntPtr.Zero, other, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
-                if (IsWindowVisible(other) != show) ShowWindow(other, show ? 5 : 0);
+                if (IsWindowVisible(other) != show) ShowWindowAsync(other, show ? 5 : 0);
         }
 
         static int GetState()
@@ -203,8 +205,12 @@ namespace DevTxt.DockApp
 
         // Перезапуск Проводника — бережно: как «Выход из Проводника» в меню панели задач (Ctrl+Shift+правая кнопка),
         // без принудительного завершения. Работает в фоне. Не закрылся за 10 секунд — не трогаем, false.
+        // Пока стоит хоть одно окно «Shell_TrayWnd» самого дока (TrayHost.OwnWindow), не делается ничего
+        // (ExplorerRules): ни просьбы закрыться, ни нового explorer.exe. Окно трея на это время не возвращается (Hold).
         public static void RestartExplorer(Action<bool> done)
         {
+            if (!ExplorerRules.MayAskExit(TrayHost.OwnWindow())) { if (done != null) done(false); return; }
+            TrayHost.Hold(true);
             new Thread(delegate()
             {
                 bool ok = false;
@@ -213,15 +219,27 @@ namespace DevTxt.DockApp
                     IntPtr bar = Bar();
                     uint pid = 0;
                     if (bar != IntPtr.Zero) GetWindowThreadProcessId(bar, out pid);
-                    if (pid != 0)
+                    if (pid != 0 && ExplorerRules.MayAskExit(TrayHost.OwnWindow()))
                     {
                         var p = System.Diagnostics.Process.GetProcessById((int)pid);
                         PostMessage(bar, 0x5B4, IntPtr.Zero, IntPtr.Zero);   // WM_USER + 436: Проводник закрывается сам
                         ok = p.WaitForExit(10000);
+                        // Проводник мог убрать панель и рабочий стол, но не закрыться целиком (держит какое-то окно):
+                        // тогда оболочки нет, и новый explorer.exe станет ею. Сначала ещё немного ждём: Windows могла
+                        // поднять оболочку сама. Пока оболочка есть хоть в каком-то виде или стоит наше окно трея —
+                        // не запускаем ничего: новый explorer.exe лишь открыл бы папку или завис бы на нашем окне.
+                        bool start = false;
+                        for (int n = 0; n < 6; n++)
+                        {
+                            start = ExplorerRules.MayStartShell(TrayHost.OwnWindow(), Bar() != IntPtr.Zero, GetShellWindow() != IntPtr.Zero, FindWindow("Progman", null) != IntPtr.Zero);
+                            if (!start) break;
+                            Thread.Sleep(500);
+                        }
+                        if (start) System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
                     }
-                    if (ok && Bar() == IntPtr.Zero) System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
                 }
                 catch { ok = false; }
+                TrayHost.Hold(false);
                 if (done != null) done(ok);
             }) { IsBackground = true, Name = "dock explorer" }.Start();
         }
@@ -363,6 +381,138 @@ namespace DevTxt.DockApp
                 File.Delete(f);
             }
             catch { }
+        }
+    }
+
+    // Рабочая область главного монитора без пустой полосы внизу, пока стоит верхняя полоса (правила — StripRules в
+    // Habits.cs). Проводнику ничего не посылается: рабочая область ставится самой Windows (SPI_SETWORKAREA без
+    // рассылки), о перемене программам — кроме Проводника — сообщается без ожидания (SendNotifyMessage), развёрнутые окна
+    // подгоняются (SWP_ASYNCWINDOWPOS). Проводник, посчитав её заново
+    // (полосы на краях сдвинулись), сам ставит свою — Keep опускает её снова. Release возвращает прежнюю; если
+    // Проводник уже поставил свою, не трогает ничего.
+    static class WorkArea
+    {
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+        [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(uint action, uint param, ref RECT r, uint winIni);
+        [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+
+        const uint SPI_SETWORKAREA = 0x2F, WM_SETTINGCHANGE = 0x1A;
+        static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+
+        static readonly object gate = new object();
+        static bool claimed;
+        static PxRect ours, before;
+        static readonly System.Collections.Generic.List<DateTime> claims = new System.Collections.Generic.List<DateTime>();
+
+        public static bool Claimed { get { return claimed; } }
+        public static PxRect Ours { get { return ours; } }
+
+        static bool Set(PxRect r, PxRect from)
+        {
+            var rc = new RECT { L = r.L, T = r.T, R = r.R, B = r.B };
+            bool ok;
+            try { ok = SystemParametersInfo(SPI_SETWORKAREA, 0, ref rc, 0); } catch { ok = false; }
+            if (ok) { Notify(); Refit(from, r); }
+            return ok;
+        }
+
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+        const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
+
+        // Развёрнутые окна — под новую рабочую область (StripRules.Refit), без ожидания: зависшее окно не задержит док
+        static void Refit(PxRect from, PxRect to)
+        {
+            try
+            {
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    RECT wr;
+                    if (!IsWindowVisible(h) || !IsZoomed(h) || !GetWindowRect(h, out wr)) return true;
+                    PxRect? fit = StripRules.Refit(new PxRect(wr.L, wr.T, wr.R, wr.B), from, to);
+                    if (fit.HasValue) SetWindowPos(h, IntPtr.Zero, fit.Value.L, fit.Value.T, fit.Value.Width, fit.Value.Height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+        }
+
+        delegate bool EnumProc(IntPtr hwnd, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+        // Программам — что рабочая область сменилась, без ожидания. Проводнику — нет: на это сообщение он считает её
+        // заново и тут же возвращает пустую полосу (проверено вживую).
+        static void Notify()
+        {
+            uint shell = 0;
+            IntPtr bar = TrayHost.ExplorerTray();
+            if (bar != IntPtr.Zero) GetWindowThreadProcessId(bar, out shell);
+            try
+            {
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    uint pid;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (pid != shell || shell == 0) SendNotifyMessage(h, WM_SETTINGCHANGE, new IntPtr(SPI_SETWORKAREA), IntPtr.Zero);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+        }
+
+        // Раз в секунду и после перемен (DockWindow): want — StripRules.Wanted. true — рабочая область изменилась.
+        public static bool Keep(bool want) { return Keep(want, 0); }
+
+        static int kept;
+
+        // keep — сколько точек внизу оставить своей полосе («Панель», StripRules.Claim с keep); 0 — до самого низа
+        public static bool Keep(bool want, int keep)
+        {
+            if (!want) return Release();
+            keep = Math.Max(0, keep);
+            if (claimed && keep != kept) Release();   // сменился вид: сначала прежняя рабочая область Проводника, от неё — новая
+            lock (gate)
+            {
+                PxRect mon, work;
+                if (!Win.PrimaryMonitor(out mon) || !Win.PrimaryWork(out work)) return false;
+                kept = keep;
+                if (claimed && work.Same(ours)) return false;
+                // Где окно панели Проводника — прямо у Windows, без сообщений: SHAppBarMessage из дока идёт через его же
+                // окно трея и вживую иногда отвечал пустым местом (0,0,0,0)
+                IntPtr tray = TrayHost.ExplorerTray();
+                RECT wr;
+                if (tray == IntPtr.Zero || !GetWindowRect(tray, out wr)) return false;
+                PxRect bar = new PxRect(wr.L, wr.T, wr.R, wr.B);
+                PxRect target = StripRules.Claim(mon, work, bar, keep);
+                if (target.Same(work)) return false;
+                DateTime now = DateTime.UtcNow;
+                claims.RemoveAll(delegate(DateTime t) { return (now - t).TotalMilliseconds > StripRules.ClaimWindowMs; });
+                if (!StripRules.MayClaim(claims.Count)) return false;
+                if (!Set(target, work)) return false;
+                claims.Add(now);
+                before = work;   // то, что поставил Проводник: его и вернуть
+                ours = target;
+                claimed = true;
+                return true;
+            }
+        }
+
+        // Вернуть рабочую область, какой её поставил Проводник. Зовётся и из чужого потока (выход, ошибка), под замком.
+        public static bool Release()
+        {
+            lock (gate)
+            {
+                if (!claimed) return false;
+                claimed = false;
+                claims.Clear();
+                PxRect now;
+                if (!Win.PrimaryWork(out now)) return false;
+                PxRect? back = StripRules.Restore(true, now, ours, before);
+                return back.HasValue && Set(back.Value, now);
+            }
         }
     }
 

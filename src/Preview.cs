@@ -54,6 +54,26 @@ namespace DevTxt.DockApp
             return new Rect((w - tw) / 2, (h - th) / 2, tw, th);
         }
 
+        // Как панель встаёт на место, когда её показывают. shown — она уже открыта (курсор перешёл на соседний значок,
+        // окна программы сменились): содержимое меняется на месте, без выезда и без нового проявления с нуля — раньше
+        // панель при каждом переходе гасла до нуля и проявлялась снова. alpha — сколько её сейчас видно: ещё гаснет
+        // (курсор вернулся, не дав ей уйти) — проявляется от того, что есть, за 83 мс, а не выезжает заново.
+        // slide — выезжать ли на 8 точек, from — с какой прозрачности, ms — за сколько проявиться (0 — сразу).
+        public static void Entry(bool shown, double alpha, bool reduced, out bool slide, out double from, out int ms)
+        {
+            if (double.IsNaN(alpha)) alpha = 0;
+            alpha = Math.Max(0, Math.Min(1, alpha));
+            if (reduced) { slide = false; from = 1; ms = 0; return; }
+            if (shown || alpha > 0)
+            {
+                slide = false;
+                from = alpha;
+                ms = alpha >= 1 ? 0 : Tokens.Motion.PressMs;
+                return;
+            }
+            slide = true; from = 0; ms = Tokens.Motion.FastMs;
+        }
+
         // Те же окна в том же виде? Тогда панель не пересобирается, меняются только заголовки.
         public static bool SameWindows(List<PreviewCard> a, List<PreviewCard> b)
         {
@@ -70,6 +90,21 @@ namespace DevTxt.DockApp
         public readonly Border Root;
         public Action<IntPtr> Pick, Shut;
         readonly List<Border> holes = new List<Border>();
+
+        // Плашка панели: тёмная у дока; у верхней полосы в светлой теме (общие кисти Ui тогда светлые) — светлая
+        public static Color Back { get { return Ui.Light ? Tokens.Light.Tooltip : Tokens.Dark.Tooltip; } }
+
+        // Несут файлы и задержались над карточкой (TopBarRules.DragHoverMs) — её окно выходит вперёд, как у Windows
+        static void DragDwell(Border box, IntPtr hwnd, Func<Action<IntPtr>> pick)
+        {
+            box.AllowDrop = true;
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(TopBarRules.DragHoverMs) };
+            timer.Tick += delegate { timer.Stop(); Action<IntPtr> p = pick(); if (p != null) p(hwnd); };
+            box.DragEnter += delegate(object s, DragEventArgs e) { e.Handled = true; e.Effects = DragDropEffects.None; box.Background = Ui.Fill; if (!timer.IsEnabled) timer.Start(); };
+            box.DragOver += delegate(object s, DragEventArgs e) { e.Handled = true; e.Effects = DragDropEffects.None; };
+            box.DragLeave += delegate(object s, DragEventArgs e) { e.Handled = true; Point p = e.GetPosition(box); if (p.X > 0 && p.Y > 0 && p.X < box.ActualWidth && p.Y < box.ActualHeight) return; timer.Stop(); box.Background = Brushes.Transparent; };
+            box.Drop += delegate(object s, DragEventArgs e) { e.Handled = true; e.Effects = DragDropEffects.None; timer.Stop(); box.Background = Brushes.Transparent; };
+        }
         readonly List<TextBlock> titles = new List<TextBlock>();
         readonly List<PreviewCard> cards;
 
@@ -145,11 +180,12 @@ namespace DevTxt.DockApp
                 close.MouseLeave += delegate { close.Background = Brushes.Transparent; };
                 close.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
                 close.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; if (Shut != null) Shut(hwnd); };
+                DragDwell(box, hwnd, delegate { return Pick; });
                 row.Children.Add(box);
             }
             Root = new Border
             {
-                CornerRadius = new CornerRadius(radius), Background = Ui.Solid(Tokens.Dark.Tooltip), BorderBrush = Ui.Rim, BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(radius), Background = Ui.Solid(Back), BorderBrush = Ui.Rim, BorderThickness = new Thickness(1),
                 Padding = new Thickness(Pad - 1), Child = row, SnapsToDevicePixels = true, UseLayoutRounding = true
             };
             TextElementFont(Root);
@@ -226,7 +262,7 @@ namespace DevTxt.DockApp
 
         const int TnpDestination = 1, TnpOpacity = 4, TnpVisible = 8;
         const int DwmCloak = 13, DwmCorners = 33, DwmBorder = 34;
-        const int FadeInMs = Tokens.Motion.FastMs, FadeOutMs = Tokens.Motion.PressMs;
+        const int FadeOutMs = Tokens.Motion.PressMs;   // проявление — PreviewRules.Entry
         public const double Gap = 8;   // от панели до значка
 
         public Action Enter, Leave;
@@ -255,7 +291,7 @@ namespace DevTxt.DockApp
             Topmost = true;
             Focusable = false;
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Background = Ui.Solid(Tokens.Dark.Tooltip);
+            Background = Ui.Solid(PreviewView.Back);
             FontFamily = Ui.TextFont;
             UseLayoutRounding = true;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
@@ -274,7 +310,7 @@ namespace DevTxt.DockApp
             };
             MouseEnter += delegate { if (Enter != null) Enter(); };
             MouseLeave += delegate { if (Leave != null) Leave(); };
-            Closed += delegate { Stop(); Free(); };
+            Closed += delegate { Stop(); StopSlide(); Free(); };
             new WindowInteropHelper(this).EnsureHandle();
         }
 
@@ -291,6 +327,7 @@ namespace DevTxt.DockApp
                     Point c;
                     if (!Win.Cursor(out c) || PresentationSource.FromVisual(this) == null) return false;
                     Point p = PointFromScreen(c);
+                    if (below) return p.X >= -2 && p.X <= ActualWidth + 2 && p.Y >= -(Gap + 4) && p.Y <= ActualHeight + 2;
                     return p.X >= -2 && p.X <= ActualWidth + 2 && p.Y >= -2 && p.Y <= ActualHeight + Gap + 4;
                 }
                 catch { return false; }
@@ -300,7 +337,31 @@ namespace DevTxt.DockApp
         // Показывает окна программы над точкой (cx, bottom) — в единицах WPF, в координатах экрана
         public void ShowFor(List<PreviewCard> list, Func<double, FrameworkElement> face, double cx, double bottom, Rect work)
         {
+            below = false;
+            Present(list, face, cx, bottom, work);
+        }
+
+        // Под точкой (cx, top) — для верхней полосы: панель выезжает вниз на 8 точек и проявляется, как у Windows 11
+        public void ShowBelow(List<PreviewCard> list, Func<double, FrameworkElement> face, double cx, double top, Rect work)
+        {
+            below = true;
+            Present(list, face, cx, top, work);
+        }
+
+        bool below, sliding;
+        double slideTo;
+        long slideAt;
+        const int SlideMs = Tokens.Motion.BaseMs;
+        const double SlideBy = 8;
+
+        void Present(List<PreviewCard> list, Func<double, FrameworkElement> face, double cx, double bottom, Rect work)
+        {
             icon = face; anchorX = cx; anchorBottom = bottom; area = work;
+            bool slide;
+            double from;
+            int inMs;
+            PreviewRules.Entry(Shown, IsVisible ? alpha : 0, Ui.ReducedMotion, out slide, out from, out inMs);
+            StopSlide();
             Stop();
             int turn = ++pass;
             Free();
@@ -330,21 +391,52 @@ namespace DevTxt.DockApp
 
             // Пока панель встаёт на место и рисует первый кадр, Windows её не показывает совсем — ни пустой, ни на старом месте
             Cloak(true);
+            Background = Ui.Solid(PreviewView.Back);
             Content = view.Root;
             Width = w; Height = h;
             Left = Math.Round(Math.Max(work.Left + 8, Math.Min(work.Right - 8 - w, cx - w / 2)));
-            Top = Math.Round(Math.Max(work.Top + 8, bottom - h));
+            // Уже открыта у соседнего значка или ещё гаснет — встаёт на новое место без выезда (PreviewRules.Entry)
+            if (below)
+            {
+                slideTo = Math.Round(Math.Max(work.Top, Math.Min(work.Bottom - 8 - h, bottom)));
+                Top = slide ? slideTo - SlideBy : slideTo;
+            }
+            else Top = Math.Round(Math.Max(work.Top + 8, bottom - h));
             if (!IsVisible) Show();
             Shown = true;
-            SetAlpha(0);
+            SetAlpha(from);
             UpdateLayout();
             PlaceThumbs();
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ContextIdle, new Action(delegate
             {
                 if (turn != pass || !Shown) return;
                 Cloak(false);
-                if (Ui.ReducedMotion) SetAlpha(1); else Fade(1, FadeInMs, null);
+                if (inMs <= 0) SetAlpha(1); else Fade(1, inMs, null);
+                if (below && slide) StartSlide();
             }));
+        }
+
+        // Выезд вниз: окно (а с ним и картинки окон, они привязаны к нему) доезжает до места за 250 мс
+        void StartSlide()
+        {
+            slideAt = clock.ElapsedMilliseconds;
+            if (sliding) return;
+            sliding = true;
+            CompositionTarget.Rendering += SlideStep;
+        }
+
+        void StopSlide()
+        {
+            if (!sliding) return;
+            sliding = false;
+            CompositionTarget.Rendering -= SlideStep;
+        }
+
+        void SlideStep(object sender, EventArgs e)
+        {
+            double t = (clock.ElapsedMilliseconds - slideAt) / (double)SlideMs;
+            if (t >= 1 || !Shown) { if (Shown) Top = slideTo; StopSlide(); return; }
+            Top = Math.Round(slideTo - SlideBy * (1 - Bezier.Fluent.Ease(t)));
         }
 
         // Окна программы изменились, пока панель открыта. Те же окна — меняются только заголовки; иначе панель собирается заново.
@@ -356,7 +448,7 @@ namespace DevTxt.DockApp
                 for (int i = 0; i < list.Count; i++) view.SetTitle(i, list[i].Title);
                 return;
             }
-            ShowFor(list, icon, anchorX, anchorBottom, area);
+            Present(list, icon, anchorX, anchorBottom, area);
         }
 
         // Прячет панель: гаснет и только потом исчезает; now — сразу (полный экран, щелчок)

@@ -88,10 +88,10 @@ namespace DevTxt.DockApp
 
         // Пункты дока в общем трее core.txt и его горячие клавиши — по нынешним настройкам. Зовётся из потока окна
         // при каждой смене настроек; одно и то же второй раз в хаб не уходит (это проверяет Family).
-        // При компактной панели Windows дока не видно — «Автоскрытие» в трее недоступно.
+        // При компактной панели Windows и с верхней полосой дока не видно — «Автоскрытие» в трее недоступно.
         public void PublishFamily()
         {
-            family.SetTray(FamilyRules.Tray(store.AutoHide, store.Bar != "modern", delegate { OnWindow(window.ToggleAutoHide); }, ShowCore));
+            family.SetTray(FamilyRules.Tray(store.AutoHide, store.LiveBar != "modern" && !store.TopBar, delegate { OnWindow(window.ToggleAutoHide); }, ShowCore));
             family.SetKeys(FamilyRules.Keys(store.ReplaceTaskbar, store.WinKey));
         }
 
@@ -114,6 +114,9 @@ namespace DevTxt.DockApp
 
         // Верхняя полоса: просьба приложению to (menu.run с key, show у core.txt и metla.txt, переключатель smena.txt)
         public void Send(string to, string command, Dictionary<string, object> args) { link.Command(to, command, args); }
+
+        // «Не беспокоить» для всей семьи (плитка быстрых настроек полосы). false — core.txt этого не умеет или его нет.
+        public bool SetFocus(bool on) { return family.SetFocus(on, 0); }
 
         // Состояние уходит целиком и только когда изменилось (или если просили обязательно)
         public void PublishSettings(bool always)

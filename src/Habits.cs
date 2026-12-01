@@ -120,11 +120,195 @@ namespace DevTxt.DockApp
         }
     }
 
+    // ───────── Пустая полоса внизу при верхней полосе ─────────
+    // С верхней полосой панель задач Windows спрятана целиком, но Проводник может держать за ней место внизу: её
+    // автоскрытие он принимает не всегда, а компактная панель Windows 11 (запущенная при TabletPostureTaskbar = 1)
+    // в свёрнутом виде держит 24 точки и автоскрытия не принимает вовсе. Дока внизу нет, и закрыть это место нечем —
+    // поэтому рабочая область главного монитора сама опускается до низа монитора (SPI_SETWORKAREA, как у RetroBar
+    // и ManagedShell). Проводник при любой перемене полос считает её заново — тогда её снова опускаем (не чаще
+    // MaxClaims раз в ClaimWindowMs). Полосу выключили или док ушёл — рабочая область возвращается такой, какой была.
+    static class StripRules
+    {
+        public const int MaxClaims = 6, ClaimWindowMs = 60000;
+
+        // Опускать ли: только в режиме верхней полосы, пока панель задач спрятана доком целиком (с треем у нас)
+        public static bool Wanted(bool barMode, bool fullSwap, bool taskbarHidden) { return barMode && fullSwap && taskbarHidden; }
+
+        // Какой сделать рабочую область. Меняется только низ, и только когда пустая полоса под рабочей областью целиком
+        // лежит в месте спрятанной панели задач (у нижнего края этого монитора, AppBarRules.Reserved без автоскрытия).
+        // Иначе — как есть: полосу держит кто-то другой, или держать нечего.
+        public static PxRect Claim(PxRect monitor, PxRect work, PxRect taskbar)
+        {
+            if (monitor.Height <= 0 || work.Height <= 0 || work.B > monitor.B || work.T < monitor.T) return work;
+            int gap = monitor.B - work.B;
+            if (gap <= 0) return work;
+            if (gap > AppBarRules.Reserved(monitor, taskbar, false)) return work;
+            return new PxRect(work.L, work.T, work.R, monitor.B);
+        }
+
+        // То же, но внизу остаётся keep точек — свёрнутая «Панель» (PanelRules) держит свою полосу, как свёрнутая панель
+        // задач Windows 11. Рабочая область кончается ровно над ней: если Проводник уже держит столько же (его спрятанная
+        // компактная панель — те же 24 точки), ничего не меняется и вместе не выходит 48; держит больше — низ опускается,
+        // меньше или ничего (автоскрытие) — поднимается. Полоса выше и места спрятанной панели, и своей — чужая: не трогаем.
+        public static PxRect Claim(PxRect monitor, PxRect work, PxRect taskbar, int keep)
+        {
+            if (keep <= 0) return Claim(monitor, work, taskbar);
+            if (monitor.Height <= 0 || work.Height <= 0 || work.B > monitor.B || work.T < monitor.T) return work;
+            keep = Math.Min(keep, monitor.Height / 2);
+            int want = monitor.B - keep, gap = monitor.B - work.B;
+            if (work.B == want) return work;
+            if (gap > Math.Max(keep, AppBarRules.Reserved(monitor, taskbar, false))) return work;
+            return new PxRect(work.L, work.T, work.R, want);
+        }
+
+        // Можно ли опустить ещё раз: claims — сколько раз уже опускали за последние ClaimWindowMs. Если Проводник всякий
+        // раз возвращает полосу сразу, не спорим с ним без конца (каждый раз развёрнутые окна встают заново).
+        public static bool MayClaim(int claims) { return claims < MaxClaims; }
+
+        // Сама Windows развёрнутые окна под новую рабочую область не подгоняет (это делается, только когда её ставит
+        // Проводник) — подгоняем их сами. win — окно, развёрнутое по старой рабочей области (выходит за её края не
+        // больше чем на рамку, Frame точек): новое место — тот же прямоугольник с низом, сдвинутым вслед за её низом.
+        // null — окно не развёрнуто по ней (другой монитор, уже подогнано, низ не менялся).
+        public const int Frame = 16;
+        public static PxRect? Refit(PxRect win, PxRect from, PxRect to)
+        {
+            int delta = to.B - from.B;
+            if (delta == 0 || from.Height <= 0 || to.Height <= 0) return null;
+            bool fits = win.L <= from.L && win.L >= from.L - Frame && win.R >= from.R && win.R <= from.R + Frame
+                && win.T <= from.T && win.T >= from.T - Frame && win.B >= from.B && win.B <= from.B + Frame;
+            if (!fits) return null;
+            return new PxRect(win.L, win.T, win.R, win.B + delta);
+        }
+
+        // Что вернуть, когда опускать больше не нужно: прежнюю рабочую область — только если сейчас стоит наша (иначе
+        // Проводник уже посчитал её сам, и трогать нечего). null — ничего не делать.
+        public static PxRect? Restore(bool claimed, PxRect now, PxRect ours, PxRect before)
+        {
+            if (!claimed || !now.Same(ours) || before.Height <= 0 || before.Same(ours)) return null;
+            return before;
+        }
+    }
+
+    // ───────── «Панель»: свёрнутая панель задач Windows 11 для планшетов, по-нашему ─────────
+    // В покое — полоса 24 точки во всю ширину внизу главного монитора с ручкой посередине (как индикатор «домой» у
+    // iPhone). Курсор дошёл до неё (или до неё донесли файлы, или щёлкнули по ручке) — панель за 250 мс поднимается до
+    // 48 точек: содержимое въезжает снизу и проявляется, ручка гаснет за 167 мс. Курсор ушёл — через 500 мс (случайный
+    // уход не в счёт) панель опускается за 167 мс, быстрее и тише. Пока открыто меню, панель, окна программы, несут
+    // значок или файлы — не опускается. Движение можно перебить посередине: оно идёт от того, где панель сейчас.
+    // У Windows она держит только свёрнутую высоту, как и сама Windows. Правила — без окон, их проверяет --selftest.
+    static class PanelRules
+    {
+        public const double CollapsedDip = 24, ExpandedDip = 48, HandleW = 108, HandleH = 4, Lift = 24;
+        public const int ExpandMs = 250, CollapseMs = 167, HandleMs = 167, LeaveMs = 500;
+
+        // Высота в точках экрана: точки WPF на масштаб, с округлением вверх
+        public static int Height(double dip, double scale) { return AppBarRules.Height(dip, scale); }
+
+        // Сколько внизу держать у Windows: всегда свёрнутую высоту — развёрнутая панель ложится поверх окон, как у Windows
+        public static int Reserve(int collapsedPx) { return Math.Max(0, collapsedPx); }
+
+        // Куда идти. expanded — панель сейчас развёрнута (или разворачивается); atStrip — курсор на свёрнутой полосе;
+        // over — над развёрнутой панелью; busy — открыто меню, панель, окна программы или значок в руке; dragIn — над
+        // панелью несут файлы; outsideMs — сколько курсор уже не над ней. Ответ — быть ли развёрнутой.
+        public static bool Expanded(bool expanded, bool atStrip, bool over, bool busy, bool dragIn, long outsideMs)
+        {
+            if (dragIn) return true;
+            if (busy) return expanded;
+            if (!expanded) return atStrip;
+            if (over || atStrip) return true;
+            return outsideMs < LeaveMs;
+        }
+
+        // Как выглядит панель при развёрнутости p (0 — свёрнута, 1 — развёрнута): высота подложки, на сколько содержимое
+        // ещё ниже своего места, его прозрачность и прозрачность ручки (она гаснет быстрее, чем въезжает содержимое)
+        public static void Pose(double p, out double surface, out double lift, out double content, out double handle)
+        {
+            if (double.IsNaN(p)) p = 0;
+            p = Math.Max(0, Math.Min(1, p));
+            surface = CollapsedDip + (ExpandedDip - CollapsedDip) * p;
+            lift = Lift * (1 - p);
+            content = p;
+            handle = Math.Max(0, 1 - p * ExpandMs / (double)HandleMs);
+        }
+
+        // Щелчки сверху над свёрнутой полосой (там пусто) уходят окнам под ней: y — от верха окна панели в точках WPF
+        public static bool PassThrough(double y, double p)
+        {
+            double surface, lift, content, handle;
+            Pose(p, out surface, out lift, out content, out handle);
+            return y < ExpandedDip - surface;
+        }
+
+        // Полоска под значком: как у Windows 11 — 6 точек у запущенной, 16 цвета акцента у окна впереди
+        public static double Dash(bool running, bool active) { return !running ? 0 : active ? 16 : 6; }
+    }
+
+    // Движение одного числа от 0 до 1 с кривой Windows 11 cubic-bezier(0, 0, 0, 1). Перебили — новое движение идёт от
+    // того, где число сейчас, и длится столько, сколько осталось пройти (полный путь — ms), без скачков.
+    class PanelMotion
+    {
+        double from, to, now;
+        long start;
+        int ms;
+
+        public PanelMotion(double at) { from = to = now = at; }
+
+        public double Target { get { return to; } }
+        public bool Running(long t) { return Value(t) != to; }
+
+        public double Value(long t)
+        {
+            if (ms <= 0) { now = to; return now; }
+            double k = Math.Min(1, Math.Max(0, (t - start) / (double)ms));
+            now = from + (to - from) * Bezier.Fluent.Ease(k);
+            if (k >= 1) { now = to; ms = 0; }
+            return now;
+        }
+
+        // К target за full мс полного пути (с текущего места — за долю); full ≤ 0 — сразу
+        public void Go(double target, long t, int full)
+        {
+            double at = Value(t);
+            from = at; to = target; start = t;
+            ms = full <= 0 ? 0 : (int)Math.Round(full * Math.Abs(target - at));
+            if (ms <= 0) now = to;
+        }
+
+        public void Set(double v) { from = to = now = v; ms = 0; }
+    }
+
+    // ───────── «Док»: щелчки и прыжки по привычкам Windows ─────────
+    // Не запущена — запустить. Одно окно — вывести вперёд, а если оно уже впереди — свернуть. Несколько окон — сначала
+    // показать их (панель над значком), щелчок при открытой панели — следующее окно. Средняя кнопка или Shift+щелчок —
+    // ещё один экземпляр. Ответ: launch, new, preview или window (что именно с окном — Logic.Decide).
+    static class DockClicks
+    {
+        public static string Decide(bool running, int windows, bool previewOpen, bool middle, bool shift)
+        {
+            if (middle || shift) return "new";
+            if (!running || windows <= 0) return "launch";
+            if (windows > 1 && !previewOpen) return "preview";
+            return "window";
+        }
+
+        // Прыжки при запуске: не больше двух, и как только появилось первое окно — допрыгнуть текущий и встать.
+        // Окно, просящее внимания, — один мягкий прыжок (Attention.Hops) и точка цветом акцента; бесконечно не прыгает никто.
+        public const int LaunchHops = 2;
+
+        // На каком прыжке встать: stopAt — уже решено (−1 — ещё нет), hop — какой идёт, running — окно уже есть
+        public static int StopAt(int stopAt, int hop, bool running) { return stopAt < 0 && running ? hop + 1 : stopAt; }
+
+        // Прыжки кончились: hop — какой по счёту идёт сейчас (с нуля); reduced — «Меньше движения»
+        public static bool Done(int hop, int stopAt, bool reduced) { return reduced || hop >= (stopAt >= 0 ? Math.Min(LaunchHops, stopAt) : LaunchHops); }
+    }
+
     // ───────── Виден ли док ─────────
     static class Presence
     {
         // Дока не должно быть видно совсем: впереди игра или видео на весь экран, или выбрана компактная панель Windows
         public static bool Away(bool fullscreen, string bar) { return fullscreen || bar == "modern"; }
+        // …или включена верхняя полоса: она вместо панели задач, внизу экрана ничего нет
+        public static bool Away(bool fullscreen, string bar, bool topBar) { return topBar || Away(fullscreen, bar); }
 
         // Окно дока спрятано (visible — как его видит сама Windows), а ему место на экране — показать снова, кто бы
         // его ни спрятал. live — настоящий док с окном (не снимок, не --demo, не --headless).
@@ -143,6 +327,36 @@ namespace DevTxt.DockApp
             if (bar == "modern") return 1;
             if (bar == "dock") return 0;
             return original >= 0 ? original : -1;
+        }
+
+        // По какому режиму вести компактную панель (bar для CompactFor). null — не трогать её вовсе: с верхней полосой
+        // панель задач Windows спрятана целиком, и ради неё незачем ни писать в реестр, ни перезапускать Проводник.
+        public static string Target(bool topBar, string bar) { return topBar ? null : bar; }
+
+        // Перезапускать ли Проводник ради новой компактной панели. Только когда человек сам сменил стиль панели задач
+        // в этом запуске (before — прошлый Target, null — его не было: док только запустился или стояла верхняя полоса)
+        // и значение в реестре правда поменялось. При запуске дока значение лишь записывается: применится при
+        // следующем входе в Windows или перезапуске Проводника.
+        public static bool Restart(string before, string now, bool changed)
+        {
+            return changed && before != null && now != null && before != now;
+        }
+    }
+
+    // ───────── Перезапуск Проводника ─────────
+    // Пока есть хоть одно окно «Shell_TrayWnd» самого дока (TrayHost.cs), Проводник не трогаем: новый Проводник, найдя
+    // чужую панель задач, ждёт её и зависает. ownTray — такое окно есть (по самой Windows, а не по нашим флагам).
+    static class ExplorerRules
+    {
+        // Можно ли попросить Проводник закрыться
+        public static bool MayAskExit(bool ownTray) { return !ownTray; }
+
+        // Можно ли запустить новый explorer.exe: только когда оболочки нет совсем (ни панели задач Проводника, ни окна
+        // рабочего стола, ни Progman) и нашего окна трея нет. Иначе — оставить как есть: оболочка жива (новый explorer.exe
+        // лишь открыл бы папку) или наше окно ещё стоит на дороге.
+        public static bool MayStartShell(bool ownTray, bool explorerTray, bool shellWindow, bool progman)
+        {
+            return !ownTray && !explorerTray && !shellWindow && !progman;
         }
     }
 
@@ -290,7 +504,7 @@ namespace DevTxt.DockApp
 
     class Attention
     {
-        public const int Hops = 3;
+        public const int Hops = 1;   // один мягкий прыжок, дальше — точка цветом акцента
         readonly Dictionary<IntPtr, long> asking = new Dictionary<IntPtr, long>();
 
         // Окно попросило внимания в момент at. true — впервые (значку пора подпрыгнуть). Окно и так впереди — не просит:

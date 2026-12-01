@@ -11,8 +11,25 @@
 //   --bin full|empty|offline  вместе с --demo: что в выдуманной корзине; --hover bin — курсор над баком
 //   --asking N          вместе с --demo: окно значка N просит внимания (под значком оранжевая точка)
 //   --apps              вместе с --shot: нарисовать меню приложений; --query текст — с этим текстом в поиске
-//   --topbar            вместе с --shot: нарисовать верхнюю полосу (данные всегда выдуманные); --hover core|app|window —
-//                       с открытым меню этой кнопки
+//   --topbar            вместе с --shot: нарисовать верхнюю полосу (данные всегда выдуманные); --hover N — курсор над значком N,
+//                       --open family|menu|quick|calendar|preview|apps|tray — под ней открыто меню семьи, меню значка (Браузер),
+//                       быстрые настройки, календарь, окна Браузера, значки за «…» или значки трея за «^»;
+//                       --open weather|bin — панель погоды или меню корзины;
+//                       --island open — остров kapsula.txt раскрыт: выдвинут из полосы вниз (360 × 120)
+//                       --light — светлая тема (как у светлой панели задач Windows 11)
+//                       --at N — то, что открыто (--open), застыло через N мс после начала открытия: кадр движения;
+//                       --swap — открытие переходом с соседнего меню (без выезда и роста)
+//   --panel             вместе с --shot: нарисовать «Панель» (данные выдуманные): свёрнутую полосу с ручкой; --expanded —
+//                       развёрнутую; --open quick|weather|calendar|bin|preview|menu|tray — развёрнутую и над ней открытое;
+//                       --light — светлая тема; --at N — без --open кадр разворачивания через N мс, с --open — открытое через N мс
+//   --dockview          вместе с --shot: вид «Док» (выдуманный); --magnify — с увеличением под курсором (--hover N),
+//                       --open preview|menu — над значком окна Браузера или его меню
+//   --record папка      записать короткую сцену (3–6 с) в кадры PNG 0001.png, 0002.png… (25 в секунду) для GIF и выйти;
+//                       всегда с выдуманными данными (как --demo), на экран ничего не выходит: окно записи — за краем экрана,
+//                       без фокуса. Прежние кадры вида 0001.png в папке удаляются. --scene hero|bin|menu|topbar|attention
+//                       (по умолчанию hero): hero — вид «Док» с увеличением, курсор по значкам и запуск с прыжками;
+//                       bin — файл летит в корзину и её меню; menu — меню приложений и поиск; topbar — меню core.txt
+//                       на верхней полосе и переход наведением на «…»; attention — значок просит внимания
 //   --selftest          проверить сборку значков из окон, закрепление, увеличение, настройки, виджеты, счётчики, названия и поиск в меню,
 //                       пункты для трея и клавиши core.txt и уход из-под игры на весь экран; код выхода 0 — всё в порядке
 //   --probe [файл]      запуститься по-настоящему, провести по доку выдуманный курсор, записать, что док увидел, и выйти
@@ -50,24 +67,38 @@ namespace DevTxt.DockApp
             int hover = -1, seconds = 0;
             if (over != null && !int.TryParse(over, out hover)) { hover = -1; overWidget = over; }
             if (Arg(args, "--seconds") != null) int.TryParse(Arg(args, "--seconds"), out seconds);
+            // Снимок вида «Док» — выдуманный док (--demo); --open preview|menu — над значком Браузера его окна или меню
+            bool dockView = shot != null && Array.IndexOf(args, "--dockview") >= 0;
+            string dockOpen = dockView ? Arg(args, "--open") : null;
+            if (dockView) { demo = true; if (hover < 0 && overWidget == null && dockOpen != null) hover = 1; }
             if (Array.IndexOf(args, "--selftest") >= 0) return SelfTest.Run();
+            // Запись сцены (Recorder.cs) — только выдуманное, как --demo и --shot
+            string record = Arg(args, "--record");
+            if (record != null) demo = true;
             DockHub.TestHook = Array.IndexOf(args, "--testhook") >= 0;
             // Запуск вместе с Windows пишется в реестр только настоящим доком; в снимках и проверках — только в памяти
             Autostart.Live = !demo && !headless && shot == null;
 
             bool created = true;
             Mutex mutex = null;
-            if (shot == null && !headless) mutex = new Mutex(true, "devtxt_dock_single_instance", out created);   // без окна второй док первому не мешает
+            if (shot == null && record == null && !headless) mutex = new Mutex(true, "devtxt_dock_single_instance", out created);   // без окна второй док первому не мешает
             if (!created) return 0;   // док уже на экране
 
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             Ui.Styles(app.Resources);   // общие подсказки и тонкие полосы прокрутки из kit.txt
             // Выключение, перезагрузка, сон и блокировка из меню приложений работают только в настоящем доке
             Session.Armed = !demo && !headless && !probe && shot == null;
+            if (record != null) return Recorder.Run(app, record, Arg(args, "--scene"));
             // Верхняя полоса — всегда с выдуманными данными: окна, хаб и Windows не трогаются
             if (shot != null && Array.IndexOf(args, "--topbar") >= 0)
             {
-                TopBarView.Shot(shot, over);
+                TopBarView.Shot(shot, over, Arg(args, "--open"), Arg(args, "--island"), Array.IndexOf(args, "--light") >= 0, Arg(args, "--at"), Array.IndexOf(args, "--swap") >= 0);
+                return 0;
+            }
+            // «Панель»: свёрнутая, развёрнутая (--expanded) или с открытым над ней (--open), тоже с выдуманными данными
+            if (shot != null && Array.IndexOf(args, "--panel") >= 0)
+            {
+                TopBarView.PanelShot(shot, Array.IndexOf(args, "--expanded") >= 0, Arg(args, "--open"), Array.IndexOf(args, "--light") >= 0, Arg(args, "--at"));
                 return 0;
             }
             if (shot != null && Array.IndexOf(args, "--apps") >= 0)
@@ -86,6 +117,7 @@ namespace DevTxt.DockApp
                 return 0;
             }
             var store = new Store(demo ? null : stateDir ?? Store.DefaultDir);
+            if (dockView) { store.View = "dock"; store.Magnify = Array.IndexOf(args, "--magnify") >= 0; }
             if (!demo && !store.Load())
             {
                 // Первый запуск: начинаем с того, что уже закреплено на панели задач Windows
@@ -104,12 +136,12 @@ namespace DevTxt.DockApp
             // Прошлый запуск не вернул панель задач (упал или его закрыли силой), а замена выключена — возвращаем сразу.
             // И не отдал своё место внизу экрана — отдаём за него (своё займём заново, когда окно появится).
             if (!demo && !headless && shot == null && !store.ReplaceTaskbar) TaskbarSwap.Recover(store.Dir);
-            if (!demo && !headless && shot == null) { AppBar.Recover(store.Dir); TopAppBar.Recover(store.Dir); }
+            if (!demo && !headless && shot == null) { AppBar.Recover(store.Dir); TopAppBar.Recover(store.Dir); TrayHost.Recover(store.Dir); }
             if (!demo && !headless && shot == null)
             {
                 // Док падает или сеанс кончается: место внизу и вверху экрана освобождается раньше, чем возвращается панель задач
-                AppDomain.CurrentDomain.UnhandledException += delegate { WinKey.Stop(); TopAppBar.Remove(); AppBar.Remove(); TaskbarSwap.Give(store.Dir); };
-                app.SessionEnding += delegate { WinKey.Stop(); TopAppBar.Remove(); AppBar.Remove(); TaskbarSwap.Give(store.Dir); };
+                AppDomain.CurrentDomain.UnhandledException += delegate { WinKey.Stop(); WorkArea.Release(); TopAppBar.Remove(); AppBar.Remove(); TrayHost.Stop(); TaskbarSwap.Give(store.Dir); };
+                app.SessionEnding += delegate { WinKey.Stop(); WorkArea.Release(); TopAppBar.Remove(); AppBar.Remove(); TrayHost.Stop(); TaskbarSwap.Give(store.Dir); };
             }
             var w = new DockWindow(demo, store, headless, Array.IndexOf(args, "--nohub") < 0);
             if (demo && Arg(args, "--bin") != null) w.DemoBin(Arg(args, "--bin"));
@@ -120,7 +152,7 @@ namespace DevTxt.DockApp
                 // Панель с окнами и перетаскивание рисуются только выдуманными: настоящие окна и закреплённое не трогаются
                 int dragged = -1;
                 if (!demo || Arg(args, "--drag") == null || !int.TryParse(Arg(args, "--drag"), out dragged)) dragged = -1;
-                w.Shot(shot, hover, overWidget, Array.IndexOf(args, "--menu") >= 0, demo && Array.IndexOf(args, "--previews") >= 0, dragged, Array.IndexOf(args, "--out") >= 0);
+                w.Shot(shot, hover, overWidget, Array.IndexOf(args, "--menu") >= 0 || dockOpen == "menu", demo && (Array.IndexOf(args, "--previews") >= 0 || dockOpen == "preview"), dragged, Array.IndexOf(args, "--out") >= 0);
                 return 0;
             }
 
@@ -272,7 +304,7 @@ namespace DevTxt.DockApp
                 Check(b.Load(), "state file is read back");
                 Check(b.Pins.Count == 2 && b.Pins[0].Name == "Чат" && b.Pins[0].Link == @"C:\l\Chat.lnk" && b.Pins[0].Args == "--processStart Chat.exe" && b.Pins[0].Icon == @"C:\Chat\app.ico,0", "a pin keeps its name, link, arguments and icon");
                 Check(b.Pins.Count == 2 && b.Pins[1].Path == @"C:\Tools\term.exe" && b.Pins[1].Name == "name:term.exe", "pinning a running app once adds it once; a Store frame is not pinned");
-                Check(b.AutoHide && b.Magnify && b.ShowRunning && b.Size == 61, "settings are read back");
+                Check(b.AutoHide && !b.Magnify && b.ShowRunning && b.Size == 61, "settings are read back");
                 Check(b.ReplaceTaskbar && b.Bar == "dock" && !b.WinKey, "the bottom bar choice and the Windows key setting are read back");
                 bool badBar = false;
                 try { b.Apply("bar", "left"); } catch { badBar = true; }
@@ -281,7 +313,7 @@ namespace DevTxt.DockApp
                 var old = new Store(dir);
                 old.Load();
                 Check(old.Bar == "dock", "the old on/off setting becomes the choice «dock.txt»");
-                Check(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(b.Describe()).Contains("\"bar\""), "core.txt sees the taskbar settings");
+                Check(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(b.Describe()).Contains("\"view\""), "core.txt sees the taskbar settings");
                 Check(!TaskbarSwap.Active && !WinKey.Installed, "a self-test never hides the taskbar or hooks the Windows key");
                 b.UnpinItem(new DockItem { Path = @"c:\tools\TERM.exe" });
                 var c = new Store(dir);
@@ -426,12 +458,17 @@ namespace DevTxt.DockApp
             Check(list != null && list.Length == 6, "the first group has six settings");
             var tgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[1] : null;
             var tlist = tgroup != null ? tgroup["items"] as object[] : null;
-            Check(tgroup != null && (string)tgroup["title"] == "Панель задач" && tlist != null && tlist.Length == 3
-                && (string)((Dictionary<string, object>)tlist[0])["key"] == "bar" && (string)((Dictionary<string, object>)tlist[0])["value"] == "both" && (string)((Dictionary<string, object>)tlist[0])["type"] == "choice"
-                && (string)((Dictionary<string, object>)tlist[1])["key"] == "winKey", "the second group is «Панель задач»: the replacement is off until asked for, then the Windows key");
-            var top = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[2] : null;
-            Check(top != null && (string)top["key"] == "topBar" && (string)top["type"] == "switch" && (string)top["label"] == "Верхняя полоса" && top["value"] is bool && !(bool)top["value"] && !top.ContainsKey("section"),
-                "…and «Верхняя полоса», a switch that is off until the person turns it on");
+            Check(tgroup != null && (string)tgroup["title"] == "Вид и панель задач" && tlist != null && tlist.Length == 3
+                && (string)((Dictionary<string, object>)tlist[1])["key"] == "winKey", "the second group is «Вид и панель задач»: the view, then the Windows key");
+            var top = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[0] : null;
+            string viewOptions = "";
+            if (top != null && top["options"] is object[]) foreach (Dictionary<string, object> o in (object[])top["options"]) viewOptions += o["value"] + "=" + o["label"] + " ";
+            Check(top != null && (string)top["key"] == "view" && (string)top["type"] == "choice" && (string)top["label"] == "Вид" && (string)top["value"] == "panel" && !top.ContainsKey("section")
+                && viewOptions == "topbar=Верхняя полоса panel=Панель dock=Док ", "…«Вид: Верхняя полоса / Панель / Док», «Панель» for a new install, got " + viewOptions);
+            Check(!new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(d).Contains("\"key\":\"bar\""), "the old bottom-bar choice (dock.txt over the Windows taskbar, the compact Windows taskbar) is no longer offered");
+            var topHide = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[2] : null;
+            Check(topHide != null && (string)topHide["key"] == "topBarAutoHide" && (string)topHide["type"] == "switch" && topHide["value"] is bool && !(bool)topHide["value"] && !topHide.ContainsKey("section"),
+                "…and its auto-hide, a switch that is off by default");
             var wgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[2] : null;
             var wlist = wgroup != null ? wgroup["items"] as object[] : null;
             Check(wgroup != null && (string)wgroup["title"] == "Виджеты" && wlist != null && wlist.Length == 7, "the third group is «Виджеты» with six widgets and the unread counters");
@@ -508,13 +545,146 @@ namespace DevTxt.DockApp
             try { s.Apply("topBar", "yes"); } catch { refused = true; }
             Check(refused && s.TopBar, "the top bar switch does not take text");
             s.Apply("topBar", false);
+            Check(s.View == "panel", "the old topBar switch turned off falls back to «Панель»");
+            s.Apply("view", "dock");
+            Check(s.View == "dock" && s.ReplaceTaskbar && !s.BarView && s.LiveBar == "dock", "settings.set view=dock: the floating dock replaces the taskbar");
+            s.Apply("view", "topbar");
+            Check(s.TopBar && s.BarView, "settings.set view=topbar: the top bar");
+            refused = false;
+            try { s.Apply("view", "bottom"); } catch { refused = true; }
+            Check(refused && s.View == "topbar", "an unknown view is refused");
+            s.Apply("view", "panel");
+            ViewChecks();
             More();
             TopBarChecks();
             var apps = DockHub.Apps(items);
             Check(apps.Length == 5 && (string)((Dictionary<string, object>)apps[0])["name"] == "Notes" && (bool)((Dictionary<string, object>)apps[0])["running"] && !(bool)((Dictionary<string, object>)apps[2])["running"], "dock.apps lists name, path and running");
+            // --record: сцена по имени, без имени — hero, незнакомая — нет; путь курсора идёт от точки к точке
+            Check(Recorder.SceneName(null) == "hero" && Recorder.SceneName("bin") == "bin" && Recorder.SceneName("topbar") == "topbar" && Recorder.SceneName("dock") == null, "record scene names");
+            Point rp = Recorder.Track(50, 0, 0, 0, 100, 10, 20), rs = Recorder.Track(-5, 0, 0, 0, 100, 10, 20), re = Recorder.Track(500, 0, 0, 0, 100, 10, 20);
+            Check(Near(rp.X, 5) && Near(rp.Y, 10) && Near(rs.X, 0) && Near(re.Y, 20), "record cursor track");
 
             Console.WriteLine(failed == 0 ? "all passed" : failed + " failed");
             return failed == 0 ? 0 : 1;
+        }
+
+        // Три вида: настройка и переход с прежнего переключателя; «Панель» — развернуть и свернуть, место у Windows, полоски
+        static void ViewChecks()
+        {
+            // ── Прежние файлы ──
+            string dir = Path.Combine(Path.GetTempPath(), "docktest_view_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string f = Path.Combine(dir, "state.json");
+                File.WriteAllText(f, "{\"settings\":{\"topBar\":true}}");
+                var a = new Store(dir); a.Load();
+                Check(a.View == "topbar", "a file with the old top bar switched on opens in «Верхняя полоса»");
+                File.WriteAllText(f, "{\"settings\":{\"topBar\":false,\"bar\":\"both\"}}");
+                var b = new Store(dir); b.Load();
+                Check(b.View == "panel", "a file from before the views (the bottom dock) opens in «Панель»: the old dock is not brought back by itself");
+                b.View = "dock"; b.Save();
+                var c = new Store(dir); c.Load();
+                Check(c.View == "dock", "the chosen view is read back");
+                Check(File.ReadAllText(f).Contains("\"view\":\"dock\"") && File.ReadAllText(f).Contains("\"topBar\":false"), "state.json keeps the view and, for older versions, the topBar switch");
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+            Check(new Store(null).View == "panel" && !new Store(null).Magnify, "a new install starts in «Панель»; magnification in «Док» is off until asked for");
+
+            // ── «Панель»: развернуть и свернуть ──
+            Check(!PanelRules.Expanded(false, false, false, false, false, 9999), "collapsed and the cursor elsewhere: stays collapsed");
+            Check(PanelRules.Expanded(false, true, true, false, false, 0), "the cursor reaches the strip: expands");
+            Check(PanelRules.Expanded(false, false, false, false, true, 0), "files dragged onto the strip: expands");
+            Check(PanelRules.Expanded(true, false, true, false, false, 0), "over the expanded panel: stays");
+            Check(PanelRules.Expanded(true, false, false, false, false, PanelRules.LeaveMs - 1) && !PanelRules.Expanded(true, false, false, false, false, PanelRules.LeaveMs),
+                "the cursor left: it waits " + PanelRules.LeaveMs + " ms before collapsing (no flicker on accidental moves)");
+            Check(PanelRules.LeaveMs >= 400 && PanelRules.LeaveMs <= 600, "the delay is 400–600 ms");
+            Check(PanelRules.Expanded(true, false, false, true, false, 99999), "a menu, panel, preview or dragged icon is open: never collapses");
+            Check(!PanelRules.Expanded(false, false, false, true, false, 0), "…and a busy panel does not expand by itself either");
+            Check(PanelRules.ExpandMs == 250 && PanelRules.CollapseMs == 167 && PanelRules.HandleMs == 167 && PanelRules.CollapseMs < PanelRules.ExpandMs, "expands in 250 ms, the handle fades in 167, collapses faster in 167");
+
+            // Движение: от того, где сейчас, без скачков
+            var m = new PanelMotion(0);
+            m.Go(1, 0, PanelRules.ExpandMs);
+            double mid = m.Value(60);
+            Check(mid > 0.3 && mid < 1, "expanding: well on the way after 60 ms (cubic-bezier(0,0,0,1) starts fast), got " + mid);
+            Check(Math.Abs(m.Value(PanelRules.ExpandMs) - 1) < 1e-9 && !m.Running(PanelRules.ExpandMs + 1), "…and there after 250 ms, no overshoot");
+            m = new PanelMotion(0);
+            m.Go(1, 0, PanelRules.ExpandMs);
+            double at = m.Value(40);
+            m.Go(0, 40, PanelRules.CollapseMs);
+            Check(Math.Abs(m.Value(40) - at) < 1e-9, "interrupted midway: the reverse starts from the current value, not from the end");
+            Check(m.Value(41) < at && m.Value(41) > 0, "…and moves smoothly from there");
+            double peak = 0;
+            for (int t = 40; t <= 400; t += 5) { double v = m.Value(t); if (v > at + 1e-9) peak = v; }
+            Check(peak == 0 && Math.Abs(m.Value(400)) < 1e-9, "…straight down to collapsed, no bounce back up");
+            m.Go(1, 400, 0);
+            Check(m.Value(400) == 1, "reduce motion: shows at once");
+
+            double surf, lift, content, handle;
+            PanelRules.Pose(0, out surf, out lift, out content, out handle);
+            Check(surf == 24 && content == 0 && handle == 1 && lift == PanelRules.Lift, "collapsed: a 24-point strip with the handle, content hidden below");
+            PanelRules.Pose(1, out surf, out lift, out content, out handle);
+            Check(surf == 48 && content == 1 && handle == 0 && lift == 0, "expanded: 48 points, content in place, no handle");
+            PanelRules.Pose(PanelRules.HandleMs / (double)PanelRules.ExpandMs, out surf, out lift, out content, out handle);
+            Check(handle == 0 && content < 1, "the handle is gone before the content is fully in");
+            Check(PanelRules.PassThrough(10, 0) && !PanelRules.PassThrough(30, 0) && !PanelRules.PassThrough(10, 1), "above the collapsed strip clicks go to the windows below; the strip and the expanded panel take them");
+            Check(PanelRules.HandleW >= 96 && PanelRules.HandleW <= 120 && PanelRules.HandleH == 4, "the handle is a 96–120 × 4 pill");
+
+            // ── Место у Windows: 24, а не 48 ──
+            Check(PanelRules.Height(PanelRules.CollapsedDip, 1) == 24 && PanelRules.Height(PanelRules.CollapsedDip, 1.5) == 36 && PanelRules.Height(PanelRules.ExpandedDip, 1) == 48, "24 / 48 points at 100 %, 36 at 150 %");
+            Check(PanelRules.Reserve(24) == 24, "the work area keeps only the collapsed height — the expanded panel lies over windows, as Windows does");
+            PxRect mon = new PxRect(0, 0, 2560, 1440), tb = new PxRect(0, 1368, 2560, 1440);
+            Check(StripRules.Claim(mon, new PxRect(0, 0, 2560, 1416), tb, 24).Same(new PxRect(0, 0, 2560, 1416)), "Explorer's hidden compact taskbar already holds 24: nothing changes, the total stays 24, not 48");
+            Check(StripRules.Claim(mon, new PxRect(0, 0, 2560, 1368), tb, 24).Same(new PxRect(0, 0, 2560, 1416)), "the hidden taskbar holds its full 72 (no auto-hide): the bottom comes down to 1440 − 24");
+            Check(StripRules.Claim(mon, new PxRect(0, 0, 2560, 1440), tb, 24).Same(new PxRect(0, 0, 2560, 1416)), "nothing held (auto-hide took): the bottom goes up to 1440 − 24");
+            Check(StripRules.Claim(mon, new PxRect(0, 0, 2560, 1300), tb, 24).Same(new PxRect(0, 0, 2560, 1300)), "someone else's bar taller than both: left alone");
+            Check(StripRules.Claim(mon, new PxRect(0, 0, 2560, 1416), tb, 0).Same(new PxRect(0, 0, 2560, 1440)), "the top bar (keep 0) still takes the whole bottom back");
+            Check(StripRules.Claim(new PxRect(0, 0, 3840, 2160), new PxRect(0, 0, 3840, 2052), new PxRect(0, 2052, 3840, 2160), 36).Same(new PxRect(0, 0, 3840, 2124)), "at 150 %: 36 px kept");
+
+            // ── Полоска под значком ──
+            Check(PanelRules.Dash(false, false) == 0 && PanelRules.Dash(true, false) == 6 && PanelRules.Dash(true, true) == 16 && PanelRules.Dash(false, true) == 0,
+                "the dash: none when not running, short when running, long (and accent) for the active window");
+            Check(PanelRules.Dash(true, true) == TopBarRules.Pill(true, true) && PanelRules.Dash(true, false) == TopBarRules.Pill(true, false), "the same dash rule as the top bar: one logic, two layouts");
+            Check(TopBarRules.PanelPressScale >= 0.86 && TopBarRules.PanelPressScale <= 0.9 && TopBarRules.PanelCellW == 44 && TopBarRules.PanelIconPx == 24, "panel cells 44 wide with 24-point icons, pressed to 0.88");
+            Check(DockWindow.ViewLabel("topbar") == "Верхняя полоса" && DockWindow.ViewLabel("panel") == "Панель" && DockWindow.ViewLabel("dock") == "Док", "the dock menu names the views like core.txt");
+            DockViewChecks();
+        }
+
+        // «Док»: щелчки как у Windows, прыжки, увеличение поровну в обе стороны, место у Windows и автоскрытие
+        static void DockViewChecks()
+        {
+            Check(DockClicks.Decide(false, 0, false, false, false) == "launch", "not running: launch");
+            Check(DockClicks.Decide(true, 1, false, false, false) == "window", "one window: activate it (or minimize it when it is already in front, Logic.Decide)");
+            var one = new DockItem { Name = "a" }; one.Windows.Add(new IntPtr(7));
+            IntPtr target;
+            Check(Logic.Decide(one, new IntPtr(1), out target) == Click.Activate && target == new IntPtr(7) && Logic.Decide(one, new IntPtr(7), out target) == Click.Minimize, "…activate when another window is in front, minimize when it is this one");
+            Check(DockClicks.Decide(true, 3, false, false, false) == "preview", "several windows: show the previews first");
+            var many = new DockItem { Name = "b" }; many.Windows.Add(new IntPtr(11)); many.Windows.Add(new IntPtr(12)); many.Windows.Add(new IntPtr(13));
+            Check(DockClicks.Decide(true, 3, true, false, false) == "window" && Logic.Decide(many, new IntPtr(11), out target) == Click.Activate && target != new IntPtr(11), "…clicking again while they are open cycles to another window");
+            Check(DockClicks.Decide(true, 2, false, true, false) == "new" && DockClicks.Decide(true, 2, true, false, true) == "new" && DockClicks.Decide(false, 0, false, true, false) == "new", "middle click or Shift+click: a new instance");
+            // Прыжки
+            Check(DockClicks.LaunchHops >= 1 && DockClicks.LaunchHops <= 2, "a launch bounces once or twice");
+            Check(!DockClicks.Done(0, -1, false) && !DockClicks.Done(1, -1, false) && DockClicks.Done(2, -1, false), "no window yet: stops after two hops, never bounces forever");
+            int stop = DockClicks.StopAt(-1, 0, true);
+            Check(stop == 1 && !DockClicks.Done(0, stop, false) && DockClicks.Done(1, stop, false), "the first window appears during the first hop: finish it and stop");
+            Check(DockClicks.StopAt(1, 1, true) == 1 && DockClicks.StopAt(-1, 1, false) == -1, "the stop, once decided, holds; no window — not decided");
+            Check(DockClicks.Done(0, -1, true), "reduce motion: no bounce");
+            Check(Attention.Hops == 1 && Attention.Phase(0, 100, false, 560) == AttentionPhase.Bounce && Attention.Phase(0, 600, false, 560) == AttentionPhase.Mark, "a window asking for attention: one gentle hop, then the accent mark");
+            // Увеличение — поровну в обе стороны
+            double[] rw = { 50, 50, 50, 50, 50 }, mw = { 50, 60, 75, 60, 50 };
+            double from, to;
+            double[] cells = Magnify.Centered(rw, mw, out from, out to);
+            Check(Math.Abs(from + 22.5) < 1e-9 && Math.Abs(to - 272.5) < 1e-9 && Math.Abs((from + to) / 2 - 125) < 1e-9, "magnified, the dock grows by the same amount on both sides and stays centred");
+            Check(Math.Abs(cells[0] - from) < 1e-9 && Math.Abs(cells[4] + mw[4] - to) < 1e-9 && Math.Abs(cells[2] - (cells[1] + mw[1])) < 1e-9, "cells follow one another without gaps");
+            cells = Magnify.Centered(rw, rw, out from, out to);
+            Check(from == 0 && to == 250, "at rest nothing moves");
+            Check(DockWindow.MaxScale <= 1.5 && DockWindow.MaxScale > 1.2, "a moderate wave: at most 1.5×");
+            Check(Magnify.Scale(0, 100, DockWindow.MaxScale) == DockWindow.MaxScale && Magnify.Scale(30, 100, 1.5) == Magnify.Scale(-30, 100, 1.5), "the wave is symmetric around the cursor");
+            // Место у Windows и автоскрытие
+            Check(AppBarRules.Wanted(true, new Store(null) { View = "dock" }.ReplaceTaskbar, false, true), "the dock reserves its height by default (maximized windows stop above it)");
+            Check(!AppBarRules.Wanted(true, true, true, true), "with auto-hide it reserves nothing");
+            Check(Presence.Away(false, "dock", false) == false && Presence.Away(true, "dock", false), "fullscreen: the dock is hidden");
         }
 
         // Верхняя полоса: место у Windows, вырез под остров, меню, разделы из хаба, что уходит из дока
@@ -522,7 +692,7 @@ namespace DevTxt.DockApp
         {
             Check(!TopBarRules.Wanted(false, true) && !TopBarRules.Wanted(true, false) && TopBarRules.Wanted(true, true), "the top bar exists only in a real dock and only when it is switched on (never in --shot, --demo, --headless)");
             Check(!new Store(null).TopBar, "the top bar is off by default");
-            Check(TopBarRules.Height(1) == 26 && TopBarRules.Height(1.5) == 39 && TopBarRules.Height(1.25) == 33 && TopBarRules.Height(double.NaN) == 26, "26 points tall, in screen pixels rounded up for the display scale");
+            Check(TopBarRules.Height(1) == 32 && TopBarRules.Height(1.5) == 48 && TopBarRules.Height(1.25) == 40 && TopBarRules.Height(double.NaN) == 32, "32 points tall, in screen pixels rounded up for the display scale");
             PxRect mon = new PxRect(0, 0, 1920, 1080), left = new PxRect(-2560, -200, 0, 1240);
             Check(TopBarRules.Propose(mon, 39).Same(new PxRect(0, 0, 1920, 39)) && TopBarRules.Propose(left, 26).Same(new PxRect(-2560, -200, 0, -174)), "asks Windows for a band along the top of the monitor, full width, in that monitor's own coordinates");
             Check(TopBarRules.Settle(new PxRect(0, 30, 1920, 69), mon, 39).Same(new PxRect(0, 30, 1920, 69)), "Windows may push it under another top bar: the height stays ours, from the top it gave");
@@ -530,7 +700,7 @@ namespace DevTxt.DockApp
             Check(TopBarRules.Island(null, 200) == 200 && TopBarRules.Island(Parse("{\"width\":236,\"expanded\":false}"), 200) == 236 && TopBarRules.Island(Parse("{\"width\":\"wide\"}"), 210) == 210, "kapsula.island gives the notch width; no state or a bad one keeps what was there (200 by default)");
             Check(TopBarRules.Island(Parse("{\"width\":420,\"expanded\":true}"), 236) == 236 && TopBarRules.Island(Parse("{\"width\":240}"), 200) == 240, "an expanded island is only for a moment: the notch keeps its resting width");
             Check(TopBarRules.Notch(200, 1440) == 200 && TopBarRules.Notch(10, 1440) == TopBarRules.IslandMin && TopBarRules.Notch(5000, 1000) == 600 && TopBarRules.Notch(double.NaN, 1440) == 200, "the notch is kept between 60 points and 60 % of the bar");
-            Check(TopBarRules.Clock(new DateTime(2026, 11, 25, 14, 5, 0)) == "Ср 25 нояб. 14:05" && TopBarRules.Clock(new DateTime(2026, 5, 3, 9, 0, 0)) == "Вс 3 мая 09:00", "the clock reads like a Mac menu bar: «Ср 25 нояб. 14:05»");
+            Check(TopBarRules.Time(new DateTime(2026, 11, 27, 12, 40, 0)) == "12:40" && TopBarRules.Time(new DateTime(2026, 5, 3, 9, 5, 0)) == "9:05" && TopBarRules.Date(new DateTime(2026, 5, 3, 9, 5, 0)) == "03.05.2026", "the clock is two lines, as on the Windows 11 taskbar: «12:40» over «27.11.2026»");
             Check(TopBarRules.DockShows("widgetClock", false) && !TopBarRules.DockShows("widgetClock", true) && !TopBarRules.DockShows("widgetVolume", true) && !TopBarRules.DockShows("widgetBattery", true)
                 && TopBarRules.DockShows("widgetMusic", true) && TopBarRules.DockShows("badges", true), "with the top bar on, the clock, volume and battery move out of the dock; the rest stays");
             var st = new Store(null);
@@ -555,38 +725,360 @@ namespace DevTxt.DockApp
             var secs = new List<MenuSection> { maska, arkada };
             Check(TopBarRules.For(secs, "DISCORD") == arkada && TopBarRules.For(secs, "DiscordPTB") == maska && TopBarRules.For(secs, "notepad") == null && TopBarRules.For(secs, "") == null, "the section is picked by the foreground process, without case; two claims — the first app by name");
 
-            // Меню
+            // Меню кнопки семьи и плитки питания
             List<BarRow> core = TopBarRules.CoreRows(false, true);
             string acts = "";
             foreach (BarRow r in core) acts += (r.Line ? "-" : r.Act) + " ";
-            Check(acts == "apps metla - settings taskmgr - session:lock session:sleep session:restart session:shutdown ", "the core.txt menu: dev.txt apps, cleanup, Windows settings, task manager, lock, sleep, restart, shut down; got " + acts);
+            Check(acts == "apps metla - settings taskmgr ", "the family menu: dev.txt apps, cleanup, Windows settings, task manager; got " + acts);
             Check(!core[0].Enabled && core[1].Enabled && !TopBarRules.CoreRows(true, false)[1].Enabled, "«Приложения dev.txt…» needs core.txt, «Уборка компьютера…» needs metla.txt online");
-            Check(core[8].Confirm == "Точно перезагрузить?" && core[9].Confirm == "Точно выключить?" && core[6].Confirm == null && core[7].Confirm == null, "restart and shut down need a second press, as in the dock's apps menu; lock and sleep do not");
-            var full = new BarApp { Name = "Notes", CanNew = true, CanReveal = true, CanPin = true, HasWindows = true, CanKill = true };
-            List<BarRow> rows = TopBarRules.AppRows(full, maska);
+            List<BarRow> power = TopBarRules.PowerTiles();
+            acts = "";
+            foreach (BarRow r in power) acts += r.Act + ":" + r.Label + " ";
+            Check(acts == "session:lock:Блокировка session:sleep:Сон session:restart:Перезагрузка session:shutdown:Выключение ", "power tiles under the family menu: lock, sleep, restart, shut down; got " + acts);
+            Check(power[2].Confirm == "Точно перезагрузить?" && power[3].Confirm == "Точно выключить?" && power[0].Confirm == null && power[1].Confirm == null && power.TrueForAll(delegate(BarRow r) { return !string.IsNullOrEmpty(r.Glyph); }),
+                "restart and shut down need a second press, as in the dock's apps menu; lock and sleep do not; every tile has an icon");
+
+            // Правый щелчок по значку: раздел из хаба сверху, окна, потом пункты дока
+            var info = new BarItemInfo { Name = "Discord", CanPin = true, Pinned = true, Running = true, Active = 1 };
+            info.Titles.Add("Друзья"); info.Titles.Add("");
+            List<BarRow> rows = TopBarRules.ItemRows(info, maska);
             acts = "";
             foreach (BarRow r in rows) acts += (r.Line ? "-" : r.Caption ? "[" + r.Label + "]" : r.Act) + " ";
-            Check(acts == "new reveal pin - [maska.txt] menu:maska:theme menu:maska:plugins - menu:maska:off menu:maska:x - hide close kill ", "the app menu: new window, show in folder, pin, then the app's own section, then hide, close all, force quit; got " + acts);
-            Check(rows[rows.Count - 1].Confirm == "Точно завершить?" && rows[2].Label == "Закрепить в доке", "force quit asks twice");
-            full.Pinned = true;
-            Check(TopBarRules.AppRows(full, null)[2].Label == "Открепить" && TopBarRules.AppRows(full, null).Count == 7, "pinned — «Открепить»; without a hub section only the common items");
-            List<BarRow> none = TopBarRules.AppRows(new BarApp(), null);
-            Check(!none[0].Enabled && !none[1].Enabled && !none[2].Enabled && !none[4].Enabled && !none[5].Enabled && !none[6].Enabled, "nothing usable ahead (the desktop) — every common item is disabled");
-            List<BarRow> win = TopBarRules.WindowRows(true, false, true, 1);
+            Check(acts == "[maska.txt] menu:maska:theme menu:maska:plugins - menu:maska:off menu:maska:x - [Окна] win:0 win:1 - new reveal unpin closeall ",
+                "the icon menu merges the app's hub items (<app>.menu) on top, then its windows, then the dock's own items; got " + acts);
+            Check(rows[1].Check && rows[4].Confirm != null && !rows[5].Enabled && rows[9].Check && !rows[8].Check && rows[9].Label == "Discord" && rows[11].Label == "Новое окно" && rows[13].Label == "Открепить от панели",
+                "hub check marks, danger and disabled items survive the merge; the window ahead is checked; an untitled window shows the app name");
+            var one = new BarItemInfo { Name = "Заметки", CanPin = true, Store = true };
+            List<BarRow> plain = TopBarRules.ItemRows(one, null);
             acts = "";
-            foreach (BarRow r in win) acts += (r.Line ? "-" : r.Act) + " ";
-            Check(acts == "min max left right topmost - all ", "the window menu: minimize, maximize, halves, always on top, all windows; got " + acts);
-            Check(win[4].Check && TopBarRules.WindowRows(true, true, false, 2)[1].Act == "restore" && TopBarRules.WindowRows(true, true, false, 2)[5].Act == "monitor", "a check mark when on top; maximized — «Восстановить»; two monitors — «На другой монитор»");
-            List<BarRow> nowin = TopBarRules.WindowRows(false, false, false, 2);
-            Check(!nowin[0].Enabled && !nowin[4].Check && !nowin[5].Enabled && nowin[nowin.Count - 1].Enabled, "no window ahead — only «Все окна» works");
-            Check(TopBarRules.Half(new PxRect(0, 26, 1920, 1040), true).Same(new PxRect(0, 26, 960, 1040)) && TopBarRules.Half(new PxRect(0, 26, 1921, 1040), false).Same(new PxRect(960, 26, 1921, 1040)), "left and right halves of the work area (under the top bar)");
-            Check(TopBarRules.Moved(new PxRect(100, 80, 900, 680), new PxRect(0, 0, 1920, 1040), new PxRect(1920, 0, 3200, 1000)).Same(new PxRect(2020, 80, 2820, 680))
-                && TopBarRules.Moved(new PxRect(1500, 0, 3000, 900), new PxRect(0, 0, 3440, 1400), new PxRect(-1280, 0, 0, 1000)).Same(new PxRect(-1280, 0, 0, 900)), "to another monitor: same offset from its corner, no bigger than it");
-            Check(TopBarRules.Next(3, 2) == 0 && TopBarRules.Next(2, -1) == 1 && TopBarRules.Next(0, 0) == -1, "the next monitor goes round");
-            Check(TopBarRules.Cells(0, 9) == 0 && TopBarRules.Cells(1, 9) == 1 && TopBarRules.Cells(50, 9) == 5 && TopBarRules.Cells(100, 9) == 9 && TopBarRules.Cells(140, 9) == 9, "battery cells: at least one while there is charge");
+            foreach (BarRow r in plain) acts += r.Act + " ";
+            Check(acts == "new pin " && plain[0].Label == "Открыть" && plain[1].Label == "Закрепить на панели", "not running, a Store app, no hub section: «Открыть» and «Закрепить на панели» only; got " + acts);
+            one.Titles.Add("Список");
+            one.Running = true;
+            List<BarRow> single = TopBarRules.ItemRows(one, TopBarRules.For(secs, "notepad"));
+            Check(single[single.Count - 1].Act == "close" && single[0].Label == "Новое окно" && !single.Exists(delegate(BarRow r) { return r.Caption; }), "one window — «Закрыть окно», no window list and no foreign section");
+            var cantPin = TopBarRules.ItemRows(new BarItemInfo { Name = "x" }, null);
+            Check(cantPin.Count == 1 && cantPin[0].Act == "pin" && !cantPin[0].Enabled, "an app that cannot be pinned — only a disabled «Закрепить на панели»");
+
+            // Полоска под значком, как у Windows 11
+            Check(TopBarRules.Pill(false, false) == 0 && TopBarRules.Pill(false, true) == 0 && TopBarRules.Pill(true, false) == 6 && TopBarRules.Pill(true, true) == 16, "indicator: none when not running, 6 points when running, 16 when its window is ahead");
+            System.Windows.Media.Color accent = BarAccent.Brush.Color;
+            BarAccent.Brush.Color = BarAccent.Fallback;
+            var it = new BarItem { Key = "k", Name = "Notes", Pinned = true };
+            var cell = new AppCell(it, new System.Windows.Controls.Border());
+            Check(cell.PillWidth == 0 && !cell.Pulsing && (string)cell.Root.ToolTip == "Notes", "a pinned app that is not running: no indicator, its name as the tooltip");
+            cell.Set(new BarItem { Key = "k", Name = "Notes", Running = true }, true);
+            Check(cell.PillWidth == 6 && cell.PillColor == Ui.Alpha(System.Windows.Media.Colors.White, TopBarRules.PillGrey) && cell.Root.ToolTip == null, "running: a 6-point grey pill (white 55 %), no tooltip (the windows preview instead)");
+            cell.Set(new BarItem { Key = "k", Name = "Notes", Running = true, Active = true }, true);
+            Check(cell.PillWidth == 16 && cell.PillColor == BarAccent.Fallback, "its window ahead: a 16-point pill in the accent colour (#4CC2FF without one)");
+            cell.Set(new BarItem { Key = "k", Name = "Notes", Running = true, Flashing = true }, true);
+            Check(cell.Pulsing && cell.PillWidth == 6, "asking for attention: the cell's orange tint is on");
+            cell.Set(new BarItem { Key = "k", Name = "Notes", Running = true, Active = true }, true);
+            Check(!cell.Pulsing, "…and it stops once the window is brought forward");
+            BarAccent.Brush.Color = accent;
+            var palette = new byte[32];
+            palette[4] = 0x4C; palette[5] = 0xC2; palette[6] = 0xFF;
+            Check(BarAccent.Pick(palette, unchecked((int)0xFFD47800)) == System.Windows.Media.Color.FromRgb(0x4C, 0xC2, 0xFF) && BarAccent.Pick(null, unchecked((int)0xFFD47800)) == System.Windows.Media.Color.FromRgb(0x00, 0x78, 0xD4) && BarAccent.Pick(null, null) == BarAccent.Fallback,
+                "accent: the palette's light-2 shade (as Windows 11 dark mode draws it), else DWM AccentColor, else #4CC2FF");
+            Check(Near(Bezier.Fluent.Ease(0), 0) && Near(Bezier.Fluent.Ease(1), 1) && Math.Abs(Bezier.Fluent.Ease(0.5) - 0.8900) < 0.002 && Bezier.Fluent.Ease(0.1) < Bezier.Fluent.Ease(0.2) && Bezier.Exit.Ease(0.5) < 0.5,
+                "cubic-bezier(0,0,0,1): 0 → 0, 1 → 1, half way ≈ 0.89 (fast start, long settle); the exit curve starts slowly");
+
+            // Меню и панели под полосой: растут из кнопки, выезжают и проявляются; переход с соседнего — без выезда;
+            // закрытие быстрее открытия
+            double po, pdy, ps;
+            Fluent.Pose(0, false, out po, out pdy, out ps);
+            Check(Near(po, 0) && Near(pdy, -Fluent.Rise) && Near(ps, Fluent.Grow), "a menu starts invisible, 8 points up under the bar and at 96 %; got " + po + " / " + pdy + " / " + ps);
+            Fluent.Pose(Fluent.MoveMs, false, out po, out pdy, out ps);
+            Check(Near(po, 1) && Near(pdy, 0) && Near(ps, 1), "…and after 250 ms stands in place, whole and opaque");
+            double po2, pdy2, ps2;
+            Fluent.Pose(60, false, out po, out pdy, out ps);
+            Fluent.Pose(120, false, out po2, out pdy2, out ps2);
+            Check(po > 0 && po < po2 && po2 <= 1 && pdy < pdy2 && pdy2 <= 0 && ps < ps2 && ps2 <= 1 && ps >= Fluent.Grow, "in between it only moves forward: no bounce, no overshoot");
+            Fluent.Pose(0, true, out po, out pdy, out ps);
+            Fluent.Pose(Fluent.SwapMs, true, out po2, out pdy2, out ps2);
+            Check(Near(po, 0) && Near(pdy, 0) && Near(ps, 1) && Near(po2, 1) && Near(pdy2, 0), "switching from the next menu: no slide and no growth, only an 83 ms fade");
+            Fluent.Pose(-5, false, out po, out pdy, out ps);
+            Check(Near(po, 0) && Near(ps, Fluent.Grow), "a time before the start is the start");
+            int[] steps = { Tokens.Motion.PressMs, Tokens.Motion.FastMs, Tokens.Motion.BaseMs, Tokens.Motion.SlowMs };
+            Check(Array.IndexOf(steps, Fluent.MoveMs) >= 0 && Array.IndexOf(steps, Fluent.FadeMs) >= 0 && Array.IndexOf(steps, Fluent.SwapMs) >= 0 && Array.IndexOf(steps, Fluent.OutMs) >= 0
+                && Fluent.OutMs < Fluent.FadeMs && Fluent.OutMs < Fluent.MoveMs, "menu timings are Windows 11 steps (83/167/250/333), and closing is faster than opening");
+            Check(Near(Fluent.Origin(150, 100, 100), 0.5) && Near(Fluent.Origin(0, 100, 100), 0) && Near(Fluent.Origin(900, 100, 100), 1) && Near(Fluent.Origin(150, 100, 0), 0.5) && Near(Fluent.Origin(double.NaN, 100, 100), 0.5),
+                "a menu grows from the middle of its button, within its own width");
+            Check(TopBarRules.HoverSwitch("family", "system") && TopBarRules.HoverSwitch("clock", "weather") && !TopBarRules.HoverSwitch("family", "family") && !TopBarRules.HoverSwitch("app", "family")
+                && !TopBarRules.HoverSwitch("family", "bin") && !TopBarRules.HoverSwitch(null, "clock") && !TopBarRules.HoverSwitch("bar", "clock") && !TopBarRules.HoverSwitch("binmenu", "tray"),
+                "with a bar menu open, hovering another bar button opens its menu instead (as in the Mac menu bar); app, bin and bar menus do not switch");
+            Check(BarFlyout.Room.Top == BarFlyout.Gap && BarFlyout.Room.Left == BarFlyout.Shadow && BarFlyout.Room.Bottom == BarFlyout.Shadow,
+                "menu windows start at the bar's lower edge: shadow room on the sides and below only, so they never cover the bar's buttons");
+            bool pSlide;
+            double pFrom;
+            int pMs;
+            PreviewRules.Entry(false, 0, false, out pSlide, out pFrom, out pMs);
+            Check(pSlide && pFrom == 0 && pMs == Tokens.Motion.FastMs, "window previews open sliding 8 points and fading in over 167 ms");
+            PreviewRules.Entry(true, 1, false, out pSlide, out pFrom, out pMs);
+            Check(!pSlide && pFrom == 1 && pMs == 0, "moving to the next icon swaps the previews in place, without fading out and in again");
+            PreviewRules.Entry(false, 0.4, false, out pSlide, out pFrom, out pMs);
+            Check(!pSlide && Near(pFrom, 0.4) && pMs == Tokens.Motion.PressMs, "back on the icon while the previews are still fading out: they come back from where they are, no new slide");
+            PreviewRules.Entry(false, 0, true, out pSlide, out pFrom, out pMs);
+            Check(!pSlide && pFrom == 1 && pMs == 0, "with animations off in Windows, previews just appear");
+            var steady = new AppCell(new BarItem { Key = "s", Name = "S", Running = true }, new System.Windows.Controls.Border());
+            steady.Set(new BarItem { Key = "s", Name = "S", Running = true, Unread = 3 }, true);
+            Check(steady.PillWidth == 6 && steady.BadgeText == "3", "an unread count arriving keeps the indicator where it is");
+            steady.Set(new BarItem { Key = "s", Name = "S", Running = true }, true);
+            Check(steady.BadgeText == null && steady.Badge == null, "read — the count is gone");
+
+            // Сколько значков до острова; остальные — за «…»
+            Check(TopBarRules.Split(5, 500, 36, 36) == 5 && TopBarRules.Split(10, 360, 36, 36) == 10 && TopBarRules.Split(11, 360, 36, 36) == 9 && TopBarRules.Split(3, 20, 36, 36) == 0 && TopBarRules.Split(0, 100, 36, 36) == 0,
+                "all icons that fit stand in the bar; one too many — the last ones go under «…», which takes a place itself");
+            var bar = new TopBarView(1, null);
+            bar.Root.Width = 1440;
+            bar.Apply(new TopBarState { Island = 200, Now = new DateTime(2026, 11, 27, 12, 40, 0) });
+            var thirty = new List<BarItem>();
+            for (int i = 0; i < 30; i++) thirty.Add(new BarItem { Key = "a" + i, Name = "App " + i, Pinned = i < 4, Running = i >= 2 });
+            bar.SetApps(thirty, false);
+            int room = TopBarRules.Split(30, 620 - 4 - 38 - 12, 36, 36);
+            Check(bar.Inline == room && bar.Inline == 14 && bar.Hidden.Count == 16 && bar.Hidden[0].Key == "a14" && bar.AppsMore.Visibility == Visibility.Visible,
+                "on a 1440-point bar with a 200-point island, 14 icons fit on the left; the other 16 are under «…», in order; got " + bar.Inline + "+" + bar.Hidden.Count);
+            // Стекло — одно во всю ширину, и за островом тоже; содержимое в вырез под остров не заходит
+            bar.Root.Measure(new Size(1440, TopBarRules.HeightDip));
+            bar.Root.Arrange(new Rect(0, 0, 1440, TopBarRules.HeightDip));
+            bar.Root.UpdateLayout();
+            double zFrom, zTo;
+            bar.Zone(out zFrom, out zTo);
+            double moreR = bar.AppsMore.TranslatePoint(new Point(bar.AppsMore.ActualWidth, 0), bar.Root).X, sysL = bar.Sys.TranslatePoint(new Point(0, 0), bar.Root).X;
+            Check(Near(bar.FillWidth, 1440) && Near(zFrom, 620) && Near(zTo, 820) && Near(bar.LeftWidth + (zTo - zFrom) + bar.RightWidth, 1440),
+                "one glass strip under the whole 1440-point bar, the island's 200 points included; the notch only reserves the middle; got glass " + bar.FillWidth + ", notch " + zFrom + "–" + zTo);
+            Check(moreR <= zFrom + 0.01 && sysL >= zTo - 0.01, "apps and «…» end before the notch, tray and quick settings start after it; got " + moreR + " / " + sysL);
+            bar.SetApps(thirty.GetRange(0, 8), false);
+            Check(bar.Inline == 8 && bar.Hidden.Count == 0 && bar.AppsMore.Visibility == Visibility.Collapsed && bar.CellOf("a7") != null && bar.CellOf("a8") == null, "fewer apps — all of them in the bar and no «…»");
+
+            // Автоскрытие: места у Windows не занимает; прячется, когда курсор ушёл, и выезжает от верхнего края
+            Check(TopBarRules.Reserve(true, 32) == 0 && TopBarRules.Reserve(false, 48) == 48 && TopBarRules.Reserve(false, -1) == 0, "with auto-hide the bar reserves no space at the top (the work area stays full height)");
+            Check(!TopBarRules.AutoHide(false, false, true, false, 5000) && !TopBarRules.AutoHide(false, false, false, false, 300) && TopBarRules.AutoHide(false, false, false, false, TopBarRules.HideAfterMs),
+                "shown: stays while the cursor is over it or just left it; hides 0.7 s after it left");
+            Check(TopBarRules.AutoHide(true, false, true, false, 0) && !TopBarRules.AutoHide(true, true, true, false, 0) && !TopBarRules.AutoHide(false, false, false, true, 99999) && !TopBarRules.AutoHide(true, false, false, true, 0),
+                "hidden: comes back only when the cursor touches the top edge; an open menu, panel or a dragged icon keeps it out");
+            var s0 = new Store(null);
+            Check(!s0.TopBarAutoHide, "auto-hide of the top bar is off by default");
+            s0.Apply("topBarAutoHide", true);
+            Check(s0.TopBarAutoHide, "settings.set topBarAutoHide=true switches it on");
+            Check(Presence.Away(false, "dock", true) && !Presence.Away(false, "dock", false) && Presence.Away(true, "both", false), "with the top bar on the dock is not shown at all (nothing at the bottom of the screen)");
+
+            // Правая часть: значки шрифтом Windows, календарь
+            Check(TopBarRules.NetGlyph(true, true) == TopBarRules.GlyphWifi && TopBarRules.NetGlyph(true, false) == TopBarRules.GlyphEthernet && TopBarRules.NetGlyph(false, true) == TopBarRules.GlyphOffline, "network glyph: Wi-Fi, cable or offline");
+            Check(TopBarRules.VolumeGlyph(0.5, true) == "" && TopBarRules.VolumeGlyph(0, false) == "" && TopBarRules.VolumeGlyph(0.2, false) == "" && TopBarRules.VolumeGlyph(0.5, false) == "" && TopBarRules.VolumeGlyph(1, false) == "", "volume glyph by level, muted — the crossed speaker");
+            Check(TopBarRules.BatteryGlyph(0, false) == "" && TopBarRules.BatteryGlyph(82, false) == "" && TopBarRules.BatteryGlyph(100, false) == "" && TopBarRules.BatteryGlyph(40, true) == "" && TopBarRules.BatteryGlyph(100, true) == "", "battery glyph in tens of percent, charging ones while plugged in");
+            DateTime[] month = TopBarRules.Month(2026, 11);
+            Check(month.Length == 42 && month[0] == new DateTime(2026, 10, 26) && month[6] == new DateTime(2026, 11, 1) && month[41] == new DateTime(2026, 12, 6) && TopBarRules.Month(2026, 6)[0] == new DateTime(2026, 6, 1),
+                "the calendar month: six weeks from Monday (November 2026 starts on a Sunday)");
             Check(Near(TopBarRules.Pixel(1), 1) && Near(TopBarRules.Pixel(1.5) * 1.5, 2) && Near(TopBarRules.Pixel(2) * 2, 3), "icon pixels are whole screen pixels");
             Check(TopBarRules.NetTip(false, true) == "Нет подключения к сети" && TopBarRules.NetTip(true, true) == "Wi-Fi: подключено", "network tips");
             Check(!TopAppBar.Registered, "a self-test never registers the top bar with Windows");
+            // Вырез по окну острова (без kapsula.island)
+            var row = new int[704];
+            for (int x = 144; x < 576; x++) row[x] = unchecked((int)0xFF1C1C1C);
+            row[300] = unchecked((int)0xFFF0F0F0);
+            int first, last;
+            Check(TopBarRules.IslandRun(row, out first, out last) && first == 144 && last == 575, "the island is found in its window's row: the first and last pixel that is neither transparent nor black");
+            Check(!TopBarRules.IslandRun(new int[704], out first, out last) && !TopBarRules.IslandRun(null, out first, out last), "an empty (all black) row or no row — no island: the whole window is used instead");
+            double iw, ic;
+            TopBarRules.IslandFrom(1504, 1936, new PxRect(0, 0, 3440, 26), 1, out iw, out ic);
+            Check(Near(iw, 432 + 16) && Near(ic, 0), "the notch from the island window: its width plus 8 points on each side, centred on it");
+            TopBarRules.IslandFrom(1500, 1800, new PxRect(0, 0, 2000, 39), 1.5, out iw, out ic);
+            Check(Near(iw, 200 + 16) && Near(ic, (1650 - 1000) / 1.5), "the notch in WPF points on a scaled display, shifted where the island is");
+            double pl, pr;
+            TopBarRules.Panes(1000, 200, 0, out pl, out pr);
+            Check(Near(pl, 400) && Near(pr, 400), "room for the content on both sides of a centred notch");
+            TopBarRules.Panes(1000, 200, 450, out pl, out pr);
+            Check(Near(pl, 800) && Near(pr, 0), "a notch never leaves the bar");
+            TopBarRules.Panes(0, 200, 0, out pl, out pr);
+            Check(pl == 0 && pr == 0, "no bar yet — no room");
+            int gx, gw;
+            TopBarRules.GlassSpan(0, 2560, true, true, 12, out gx, out gw);
+            Check(gx == -12 && gw == 2560 + 24, "one glass under the whole bar, past the screen edges where no other monitor is");
+            TopBarRules.GlassSpan(1920, 4480, false, false, 12, out gx, out gw);
+            Check(gx == 1920 && gw == 2560, "a monitor on both sides — the glass is exactly the bar's width, the notch included");
+            BarExtraChecks();
+            TrayChecks();
+        }
+
+        // Верхняя полоса: погода, счётчики непрочитанного, события под календарём, корзина, светлая тема, файлы над значком
+        static void BarExtraChecks()
+        {
+            // Погода — кнопкой справа, пока kapsula.txt её присылает
+            WeatherInfo w = WeatherInfo.From(Parse("{\"temp\":2.6,\"text\":\"облачно\",\"icon\":\"cloudy\",\"city\":\"Москва\"}"));
+            Check(!TopBarRules.WeatherShown(null) && TopBarRules.WeatherShown(w) && WeatherInfo.From(Parse("{\"text\":\"снег\"}")) == null, "the weather button is there only while kapsula.weather has a temperature");
+            Check(TopBarRules.WeatherTemp(w) == "+3°" && TopBarRules.WeatherTemp(WeatherInfo.From(Parse("{\"temp\":-12.4}"))) == "−12°" && TopBarRules.WeatherTemp(WeatherInfo.From(Parse("{\"temp\":0.3}"))) == "0°" && TopBarRules.WeatherTemp(null) == "",
+                "temperature on the bar: «+3°», «−12°», «0°»");
+            Check(TopBarRules.WeatherWord(w) == "Облачно" && TopBarRules.WeatherWord(WeatherInfo.From(Parse("{\"temp\":1,\"text\":\"сильный ливень с градом\"}"))) == "Сильный ливен…" && TopBarRules.WeatherWord(WeatherInfo.From(Parse("{\"temp\":1}"))) == "",
+                "the condition word: capitalised, cut at 14 letters with «…», none without text; got " + TopBarRules.WeatherWord(w));
+            var v = new TopBarView(1, null);
+            v.Root.Width = 1440;
+            v.Apply(new TopBarState { Island = 200, Now = new DateTime(2026, 11, 27, 12, 40, 0) });
+            v.SetExtras(new BarExtras());
+            Check(v.Weather.Visibility == Visibility.Collapsed && v.Bin.Visibility == Visibility.Collapsed, "kapsula.txt offline or no weather — no weather button; metla.txt nowhere — no bin");
+            v.SetExtras(new BarExtras { Weather = w });
+            v.Layout();
+            Check(v.Weather.Visibility == Visibility.Visible && v.WeatherText == "+3° Облачно" && (string)v.Weather.ToolTip == "облачно · Москва", "with weather: glyph, «+3°» and the word when there is room; got " + v.WeatherText);
+            v.Root.Width = 470;
+            v.Layout();
+            Check(!v.WeatherWordShown && v.WeatherText == "+3°", "a narrow bar — just the temperature; got " + v.WeatherText);
+            v.Root.Width = 1440;
+            v.Layout();
+            Check(v.WeatherWordShown, "…and the word comes back when there is room again");
+            v.SetExtras(new BarExtras());
+            Check(v.Weather.Visibility == Visibility.Collapsed, "the weather goes away (kapsula.txt closed) — so does the button");
+
+            // Корзина metla.txt
+            v.SetExtras(new BarExtras { Bin = true, BinData = BinInfo.From(Parse("{\"count\":0,\"bytes\":0}")) });
+            Check(v.Bin.Visibility == Visibility.Visible && !v.BinFullShown && (string)v.Bin.ToolTip == "Корзина\nпусто", "an empty bin: the bin glyph without the dot, «пусто» in the tip");
+            v.SetExtras(new BarExtras { Bin = true, BinData = BinInfo.From(Parse("{\"count\":3,\"bytes\":2048}")) });
+            Check(v.BinFullShown && (string)v.Bin.ToolTip == BinRules.Tip(BinInfo.From(Parse("{\"count\":3,\"bytes\":2048}"))) && ((string)v.Bin.ToolTip).StartsWith("Корзина\n3"), "a full bin: the dot, what is in it in the tip; got " + v.Bin.ToolTip);
+            v.SetExtras(new BarExtras { Bin = true });
+            Check(v.Bin.Visibility == Visibility.Visible && !v.BinFullShown && (string)v.Bin.ToolTip == "Корзина\n" + BinRules.Offline, "metla.txt installed but not running — the bin stays (it opens Explorer's), «не запущена» in the tip");
+            Check(!TopBarRules.BinFull(null) && !TopBarRules.BinFull(BinInfo.From(Parse("{\"count\":0,\"bytes\":0}"))) && TopBarRules.BinFull(BinInfo.From(Parse("{\"count\":1,\"bytes\":0}"))), "full means something is in it");
+
+            // Счётчики непрочитанного на значках
+            Check(TopBarRules.BadgeText(0) == null && TopBarRules.BadgeText(-5) == null && TopBarRules.BadgeText(1) == "1" && TopBarRules.BadgeText(99) == "99" && TopBarRules.BadgeText(100) == "99+" && TopBarRules.BadgeText(-1) == "",
+                "badge: the number up to 99, then «99+»; unknown count — a dot; none — no badge");
+            UnreadInfo u = UnreadInfo.From(Parse("{\"total\":253,\"apps\":{\"Discord\":3,\"steam\":250}}"));
+            Check(TopBarRules.Unread(u, Logic.ExeOf(new DockItem { Path = @"C:\Apps\Discord.exe" }), true) == 3 && TopBarRules.Unread(u, "steamwebhelper.exe", true) == 250 && TopBarRules.Unread(u, "notepad.exe", true) == 0
+                && TopBarRules.Unread(u, "discord.exe", false) == 0 && TopBarRules.Unread(null, "discord.exe", true) == 0, "kapsula.unread maps to the app by its file, as the dock did (steamwebhelper is Steam); the badges switch turns them off");
+            var bc = new AppCell(new BarItem { Key = "s", Name = "Steam", Running = true, Unread = 250 }, new System.Windows.Controls.Border());
+            Check(bc.BadgeText == "99+" && bc.Badge != null && bc.Badge.HorizontalAlignment == HorizontalAlignment.Right && bc.Badge.VerticalAlignment == VerticalAlignment.Bottom, "an icon with 250 unread shows «99+» in the bottom-right corner, as on Windows 11");
+            bc.Set(new BarItem { Key = "s", Name = "Steam", Running = true, Unread = 7 }, true);
+            Check(bc.BadgeText == "7", "the number changes in place");
+            bc.Set(new BarItem { Key = "s", Name = "Steam", Running = true, Unread = -1 }, true);
+            Check(bc.BadgeText == "" && bc.Badge != null && Near(bc.Badge.Width, 8), "unknown count — an 8-point dot");
+            bc.Set(new BarItem { Key = "s", Name = "Steam", Running = true }, true);
+            Check(bc.BadgeText == null && bc.Badge == null, "read everything — the badge goes");
+            Check(new BarItem { Key = "a", Unread = 2 }.Sig != new BarItem { Key = "a", Unread = 3 }.Sig, "a new count redraws the icon (it is part of the signature)");
+
+            // События под календарём
+            CalendarInfo cal = CalendarInfo.From(Parse("{\"events\":[{\"title\":\"Утро\",\"start\":\"09:00\",\"end\":\"10:00\"},{\"title\":\"ДР\",\"start\":\"00:00\",\"end\":\"23:59\"},{\"title\":\"Созвон\",\"start\":\"13:00\",\"end\":\"13:30\"},"
+                + "{\"title\":\"Ревью\",\"start\":\"15:00\",\"end\":\"16:00\"},{\"title\":\"Спорт\",\"start\":\"18:30\",\"end\":\"18:30\"},{\"title\":\"Кино\",\"start\":\"21:00\",\"end\":\"23:00\"}]}"));
+            DateTime noon = new DateTime(2026, 11, 27, 12, 40, 0);
+            List<CalendarEvent> ag = TopBarRules.Agenda(cal, noon);
+            Check(ag.Count == 4 && ag[0].Title == "ДР" && ag[1].Title == "Созвон" && ag[3].Title == "Спорт", "under the month: what is left of today, no more than four (the morning one is over)");
+            Check(TopBarRules.AgendaTime(ag[0]) == "весь день" && TopBarRules.AgendaTime(ag[1]) == "13:00–13:30" && TopBarRules.AgendaTime(ag[3]) == "18:30", "event times: «весь день», «13:00–13:30», «18:30»");
+            Check(TopBarRules.Agenda(null, noon).Count == 0 && new CalendarView(noon, null).AgendaCount == 0 && new CalendarView(noon, cal).AgendaCount == 4 && TopBarRules.Agenda(cal, new DateTime(2026, 11, 27, 23, 30, 0)).Count == 1,
+                "no kapsula.calendar — no list; late at night only the all-day event is left");
+
+            // Светлая и тёмная тема
+            System.Windows.Media.Color acc = BarAccent.Brush.Color;
+            Check(BarTheme.Of("label", true) == Tokens.Light.Label && BarTheme.Of("label", false) == System.Windows.Media.Colors.White && BarTheme.Of("hover", true) == System.Windows.Media.Colors.Black && BarTheme.Of("hover", false) == System.Windows.Media.Colors.White,
+                "palette: near-black text and black hover in light, white in dark");
+            System.Windows.Media.Color menuL = BarTheme.Of("menu", true), rimL = BarTheme.Of("rim", true);
+            Check(menuL.R == 0xF3 && menuL.G == 0xF3 && menuL.B == 0xF3 && rimL.R == 0 && rimL.A >= 0x0F && rimL.A <= 0x15 && BarTheme.Of("menu", false) == Tokens.Dark.Menu,
+                "light flyouts are #F3F3F3 with a black 6–8 % border; dark ones as before");
+            Check(BarTheme.Of("pill", false) == Ui.Alpha(System.Windows.Media.Colors.White, TopBarRules.PillGrey) && BarTheme.Of("pill", true).R == 0 && BarTheme.Of("tint", true).R == 0xF3 && BarTheme.Of("tint", false).R == 0x20
+                && BarTheme.Of("glass", true).R == 0xF3 && BarTheme.Of("glass", false).R == 0x20, "running pill grey on either; the bar tint and the glass backdrop switch with the theme");
+            System.Windows.Media.SolidColorBrush hv = BarTheme.Hover();
+            bool lightWas = BarTheme.Light;
+            BarTheme.Set(true);
+            Check(BarTheme.Light && BarTheme.Label.Color == Tokens.Light.Label && BarTheme.Menu.Color == menuL && BarTheme.Tint.Color == BarTheme.Of("tint", true) && hv.Color == System.Windows.Media.Colors.Black && hv.Opacity == 0,
+                "switching to light repaints the bar's own brushes in place; hover fills turn black and stay hidden");
+            Check(!Ui.Light, "the self-test bar is not attached: the shared kit brushes (the dock's) stay dark");
+            var lc = new AppCell(new BarItem { Key = "l", Name = "x", Running = true }, new System.Windows.Controls.Border());
+            Check(lc.PillColor == BarTheme.Of("pill", true), "light: the running pill is dark grey");
+            BarTheme.Set(false);
+            Check(!BarTheme.Light && BarTheme.Label.Color == System.Windows.Media.Colors.White && hv.Color == System.Windows.Media.Colors.White && !BarTheme.Set(false), "…and back to dark; the same theme twice changes nothing");
+            BarTheme.Set(lightWas);
+            BarAccent.Brush.Color = acc;
+            var pal = new byte[32];
+            pal[4] = 0x4C; pal[5] = 0xC2; pal[6] = 0xFF; pal[16] = 0x00; pal[17] = 0x5A; pal[18] = 0x9E;
+            Check(BarAccent.Pick(pal, null, true) == System.Windows.Media.Color.FromRgb(0x00, 0x5A, 0x9E) && BarAccent.Pick(pal, null, false) == System.Windows.Media.Color.FromRgb(0x4C, 0xC2, 0xFF) && BarAccent.Pick(null, null, true) == BarAccent.LightFallback,
+                "accent in light: the palette's dark-1 shade (as the light Windows 11 taskbar), #005FB8 without one");
+
+            // Файлы над значком: задержка 500 мс
+            var dw = new DragDwell();
+            dw.Move("a", 0);
+            Check(TopBarRules.DragHoverMs == 500 && dw.Due(499) == null && dw.Due(500) == "a" && dw.Due(2000) == null, "files held over an icon: after 500 ms it fires, once");
+            dw.Move("b", 2000); dw.Move("b", 2300);
+            Check(dw.Due(2400) == null && dw.Due(2500) == "b", "moving to another icon starts the count again; staying on it does not");
+            dw.Move("a", 3000); dw.Move("c", 3400);
+            Check(dw.Due(3600) == null && dw.Due(3900) == "c", "passing over an icon on the way does nothing");
+            dw.Move(null, 4000);
+            Check(dw.Due(99999) == null && dw.Key == null, "off the bar — nothing");
+            Check(TopBarRules.DragAction(false, 0) == "none" && TopBarRules.DragAction(true, 1) == "activate" && TopBarRules.DragAction(true, 3) == "preview" && TopBarRules.DragAction(true, 0) == "none",
+                "one window comes forward, several open the preview (a card held 500 ms comes forward), not running — nothing");
+        }
+
+        // SHELLTRAYDATA, как её присылает shell32: подпись, NIM_*, NOTIFYICONDATA32
+        static byte[] TrayData(int nim, int size, uint hwnd, uint id, uint flags, uint callback, string tip, uint state, uint mask, uint version, Guid guid)
+        {
+            var d = new byte[8 + 956];
+            BitConverter.GetBytes(TrayRules.Magic).CopyTo(d, 0);
+            BitConverter.GetBytes(nim).CopyTo(d, 4);
+            BitConverter.GetBytes(size).CopyTo(d, 8);
+            BitConverter.GetBytes(hwnd).CopyTo(d, 12);
+            BitConverter.GetBytes(id).CopyTo(d, 16);
+            BitConverter.GetBytes(flags).CopyTo(d, 20);
+            BitConverter.GetBytes(callback).CopyTo(d, 24);
+            System.Text.Encoding.Unicode.GetBytes(tip ?? "").CopyTo(d, 8 + 24);
+            BitConverter.GetBytes(state).CopyTo(d, 8 + 280);
+            BitConverter.GetBytes(mask).CopyTo(d, 8 + 284);
+            BitConverter.GetBytes(version).CopyTo(d, 8 + 800);
+            guid.ToByteArray().CopyTo(d, 8 + 936);
+            return d;
+        }
+
+        static void TrayChecks()
+        {
+            uint msgTip = TrayRules.NIF_MESSAGE | TrayRules.NIF_TIP | TrayRules.NIF_ICON;
+            TrayMsg add = TrayRules.Parse(TrayData(TrayRules.NIM_ADD, 956, 0x1234, 7, msgTip, 0x8001, "Telegram", 0, 0, 0, Guid.Empty));
+            Check(add != null && add.Message == TrayRules.NIM_ADD && add.Hwnd == 0x1234 && add.Id == 7 && add.Callback == 0x8001 && add.Tip == "Telegram" && (add.Flags & TrayRules.NIF_GUID) == 0,
+                "NOTIFYICONDATA from WM_COPYDATA is read: window, id, callback message and tip");
+            Check(TrayRules.Parse(new byte[20]) == null && TrayRules.Parse(null) == null && TrayRules.Parse(TrayData(9, 956, 1, 1, 0, 0, "", 0, 0, 0, Guid.Empty)) == null, "not a tray message (wrong signature, too short, unknown NIM) — refused");
+            TrayMsg neg = TrayRules.Parse(TrayData(TrayRules.NIM_ADD, 956, 0xFFFF0010, 1, 0, 0, "", 0, 0, 0, Guid.Empty));
+            Check(neg.Hwnd == unchecked((int)0xFFFF0010), "a 32-bit window field is sign-extended, as 64-bit Windows does with window handles");
+            TrayMsg old = TrayRules.Parse(TrayData(TrayRules.NIM_ADD, 152, 5, 1, TrayRules.NIF_TIP, 0, new string('x', 100), 1, 1, 4, Guid.Empty));
+            Check(old.Tip.Length == 64 && old.State == 0 && old.Version == 0, "the oldest NOTIFYICONDATA (152 bytes): a 64-letter tip and no state or version");
+            var g = Guid.NewGuid();
+            TrayMsg withGuid = TrayRules.Parse(TrayData(TrayRules.NIM_ADD, 956, 9, 3, TrayRules.NIF_GUID | TrayRules.NIF_STATE, 0, "", TrayRules.NIS_HIDDEN, TrayRules.NIS_HIDDEN, 0, g));
+            Check(withGuid.Guid == g && (withGuid.Flags & TrayRules.NIF_GUID) != 0 && withGuid.State == TrayRules.NIS_HIDDEN, "a GUID icon and its hidden state are read");
+
+            var icons = new List<TrayIcon>();
+            bool changed;
+            Check(TrayRules.Apply(icons, add, null, 1, out changed) && changed && icons.Count == 1 && icons[0].Tip == "Telegram", "NIM_ADD adds an icon");
+            TrayMsg modUnknown = TrayRules.Parse(TrayData(TrayRules.NIM_MODIFY, 956, 0x1234, 8, TrayRules.NIF_TIP, 0, "x", 0, 0, 0, Guid.Empty));
+            Check(!TrayRules.Apply(icons, modUnknown, null, 2, out changed) && !changed && icons.Count == 1, "NIM_MODIFY of an unknown icon fails (programs then add it again)");
+            TrayMsg mod = TrayRules.Parse(TrayData(TrayRules.NIM_MODIFY, 956, 0x1234, 7, TrayRules.NIF_TIP, 0, "Telegram (3)", 0, 0, 0, Guid.Empty));
+            Check(TrayRules.Apply(icons, mod, null, 3, out changed) && icons[0].Tip == "Telegram (3)" && icons[0].Callback == 0x8001, "NIM_MODIFY changes only what its flags name");
+            TrayMsg ver = TrayRules.Parse(TrayData(TrayRules.NIM_SETVERSION, 956, 0x1234, 7, 0, 0, "", 0, 0, 4, Guid.Empty));
+            Check(TrayRules.Apply(icons, ver, null, 4, out changed) && icons[0].Version == 4, "NIM_SETVERSION remembers the version (4 — coordinates in wParam)");
+            Check(TrayRules.Apply(icons, withGuid, null, 5, out changed) && icons.Count == 2 && icons[1].HasGuid && icons[1].Hidden, "a GUID icon is its own icon; NIS_HIDDEN hides it");
+            Check(TrayRules.Visible(icons).Count == 1 && TrayRules.Visible(icons)[0].Id == 7, "hidden icons are not shown");
+            TrayMsg addAgain = TrayRules.Parse(TrayData(TrayRules.NIM_ADD, 956, 0x1234, 7, TrayRules.NIF_TIP, 0, "again", 0, 0, 0, Guid.Empty));
+            Check(TrayRules.Apply(icons, addAgain, null, 6, out changed) && icons.Count == 2 && icons[0].Tip == "again", "NIM_ADD of a known icon updates it instead of doubling it");
+            TrayMsg del = TrayRules.Parse(TrayData(TrayRules.NIM_DELETE, 956, 0x1234, 7, 0, 0, "", 0, 0, 0, Guid.Empty));
+            Check(TrayRules.Apply(icons, del, null, 7, out changed) && changed && icons.Count == 1 && !TrayRules.Apply(icons, del, null, 8, out changed), "NIM_DELETE removes it; twice — fails");
+
+            var many = new List<TrayIcon>();
+            for (int i = 0; i < 5; i++) many.Add(new TrayIcon { Hwnd = i + 1, Id = 1, Order = i });
+            Check(TrayRules.Visible(many)[0].Order == 4, "the newest icon stands on the left, as in Windows");
+            Check(TrayRules.Inline(5, 12) == 5 && TrayRules.Inline(12, 12) == 12 && TrayRules.Inline(13, 12) == 11 && TrayRules.Inline(0, 12) == 0, "up to 12 icons in the bar; more — 11 and the «more» arrow");
+
+            IntPtr w, l;
+            TrayRules.Mouse(4, 7, TrayRules.WM_RBUTTONUP, 3000, 12, out w, out l);
+            Check(w.ToInt64() == ((12 << 16) | 3000) && l.ToInt64() == ((7 << 16) | TrayRules.WM_RBUTTONUP), "version 4: cursor in wParam, message and id in lParam");
+            TrayRules.Mouse(0, 7, TrayRules.WM_LBUTTONUP, 3000, 12, out w, out l);
+            Check(w.ToInt64() == 7 && l.ToInt64() == TrayRules.WM_LBUTTONUP, "older versions: id in wParam, message in lParam");
+            int[] r4 = TrayRules.Press(MouseButtonKind.Right, true, false, 4), r0 = TrayRules.Press(MouseButtonKind.Right, true, false, 0);
+            Check(r4.Length == 2 && r4[1] == TrayRules.WM_CONTEXTMENU && r0.Length == 1 && r0[0] == TrayRules.WM_RBUTTONUP, "right button up: version 3+ also gets WM_CONTEXTMENU");
+            int[] l4 = TrayRules.Press(MouseButtonKind.Left, true, false, 4), ld = TrayRules.Press(MouseButtonKind.Left, false, true, 4), lu = TrayRules.Press(MouseButtonKind.Left, true, true, 4);
+            Check(l4.Length == 2 && l4[1] == TrayRules.NIN_SELECT && ld[0] == TrayRules.WM_LBUTTONDBLCLK && lu.Length == 1, "left click: NIN_SELECT after the button goes up; a double click sends WM_LBUTTONDBLCLK");
+
+            var q = new byte[36];
+            BitConverter.GetBytes(TrayRules.Magic).CopyTo(q, 0); BitConverter.GetBytes(1).CopyTo(q, 4); BitConverter.GetBytes(36).CopyTo(q, 8);
+            BitConverter.GetBytes(0x4321).CopyTo(q, 12); BitConverter.GetBytes(9u).CopyTo(q, 16);
+            int what; long qh; uint qid; Guid qg;
+            Check(TrayRules.RectQuery(q, out what, out qh, out qid, out qg) && what == 1 && qh == 0x4321 && qid == 9, "Shell_NotifyIconGetRect from a 32-bit layout");
+            var q64 = new byte[48];
+            BitConverter.GetBytes(TrayRules.Magic).CopyTo(q64, 0); BitConverter.GetBytes(2).CopyTo(q64, 4); BitConverter.GetBytes(48).CopyTo(q64, 8);
+            BitConverter.GetBytes(0x7777L).CopyTo(q64, 16); BitConverter.GetBytes(3u).CopyTo(q64, 24);
+            Check(TrayRules.RectQuery(q64, out what, out qh, out qid, out qg) && what == 2 && qh == 0x7777 && qid == 3, "Shell_NotifyIconGetRect from a 64-bit layout");
+            Check(TrayRules.Corner(3000, 12) == ((12 << 16) | 3000), "the icon corner goes back as two 16-bit numbers");
+            Check(!TrayHost.Running, "a self-test never creates the tray window");
         }
 
         // Значение переключателя из первой группы описания
@@ -867,6 +1359,39 @@ namespace DevTxt.DockApp
             Check(!AppBarRules.Wanted(true, false, false, true), "next to the Windows taskbar (or with the compact one) it takes none either");
             Check(!AppBarRules.Wanted(false, true, false, true), "a snapshot, --demo or --headless never registers anything");
             Check(!AppBarRules.Wanted(true, true, false, false), "not before the Windows taskbar is hidden (Take first, then the band): otherwise it lands above the place the taskbar still holds");
+            // ── Пустая полоса внизу при верхней полосе (StripRules) ──
+            // Числа с живой машины: 3440×1440, 100 %, верхняя полоса 32 точки, спрятанная панель задач (компактная,
+            // окно 0,1368–3440,1440, автоскрытия нет) держит внизу 24 точки: рабочая область 0,32–3440,1416
+            {
+                PxRect sMon = new PxRect(0, 0, 3440, 1440), sBar = new PxRect(0, 1368, 3440, 1440), sNow = new PxRect(0, 32, 3440, 1416);
+                Check(StripRules.Wanted(true, true, true), "with the top bar replacing the taskbar the empty strip at the bottom is taken back");
+                Check(!StripRules.Wanted(false, true, true) && !StripRules.Wanted(true, false, true) && !StripRules.Wanted(true, true, false),
+                    "not without the top bar, not when the taskbar is not swapped out entirely (no tray of our own), not while it is still shown");
+                PxRect sGot = StripRules.Claim(sMon, sNow, sBar);
+                Check(sGot.Same(new PxRect(0, 32, 3440, 1440)), "the 24 px the hidden taskbar holds go back to windows; only the 32 px top bar stays reserved, got " + sGot);
+                Check(StripRules.Claim(sMon, new PxRect(0, 32, 3440, 1368), sBar).Same(new PxRect(0, 32, 3440, 1440)), "the full 72 px a hidden taskbar without auto-hide holds are taken back too");
+                Check(StripRules.Claim(sMon, new PxRect(0, 32, 3440, 1300), sBar).Same(new PxRect(0, 32, 3440, 1300)), "a strip taller than the taskbar's place is someone else's bar: left alone");
+                Check(StripRules.Claim(sMon, new PxRect(0, 32, 3440, 1440), sBar).Same(new PxRect(0, 32, 3440, 1440)), "nothing held at the bottom: nothing to change");
+                Check(StripRules.Claim(sMon, sNow, new PxRect(0, 0, 3440, 72)).Same(sNow) && StripRules.Claim(sMon, sNow, new PxRect()).Same(sNow) && StripRules.Claim(sMon, sNow, new PxRect(-1920, 1008, 0, 1080)).Same(sNow),
+                    "a taskbar at the top, not found or on another monitor explains nothing at our bottom: left alone");
+                Check(StripRules.Claim(sMon, new PxRect(100, 32, 3340, 1416), sBar).Same(new PxRect(100, 32, 3340, 1440)), "bars on the side edges keep their place: only the bottom moves");
+                Check(StripRules.Claim(new PxRect(0, 0, 2880, 1620), new PxRect(0, 48, 2880, 1584), new PxRect(0, 1512, 2880, 1620)).Same(new PxRect(0, 48, 2880, 1620)), "at 150 %: 36 px held under a 108 px taskbar window go back as well");
+                Check(StripRules.MayClaim(0) && StripRules.MayClaim(StripRules.MaxClaims - 1) && !StripRules.MayClaim(StripRules.MaxClaims) && StripRules.MaxClaims >= 3 && StripRules.ClaimWindowMs >= 30000,
+                    "if Explorer keeps putting the strip back, the dock stops after " + StripRules.MaxClaims + " tries a minute instead of fighting it");
+                PxRect sOurs = new PxRect(0, 32, 3440, 1440);
+                PxRect? sBack = StripRules.Restore(true, sOurs, sOurs, sNow);
+                Check(sBack.HasValue && sBack.Value.Same(sNow), "turning the top bar off (or quitting) puts back the work area Explorer had set");
+                Check(!StripRules.Restore(true, new PxRect(0, 0, 3440, 1368), sOurs, sNow).HasValue && !StripRules.Restore(false, sOurs, sOurs, sNow).HasValue && !StripRules.Restore(true, sOurs, sOurs, new PxRect()).HasValue,
+                    "Explorer already set its own (or nothing was changed, or nothing to go back to): nothing is touched");
+                // Развёрнутые окна вживую: -8,24–3448,1424 при рабочей области 0,32–1416 (рамка 8 точек)
+                PxRect? sFit = StripRules.Refit(new PxRect(-8, 24, 3448, 1424), sNow, sOurs);
+                Check(sFit.HasValue && sFit.Value.Same(new PxRect(-8, 24, 3448, 1448)), "a maximized window grows down with the work area: -8,24–3448,1424 → …1448, got " + (sFit.HasValue ? sFit.Value.ToString() : "nothing"));
+                PxRect? sShrink = StripRules.Refit(new PxRect(-8, 24, 3448, 1448), sOurs, sNow);
+                Check(sShrink.HasValue && sShrink.Value.Same(new PxRect(-8, 24, 3448, 1424)), "and shrinks back when the work area is returned");
+                Check(!StripRules.Refit(new PxRect(100, 100, 900, 700), sNow, sOurs).HasValue && !StripRules.Refit(new PxRect(-1928, -8, 8, 1048), sNow, sOurs).HasValue
+                    && !StripRules.Refit(new PxRect(-8, 24, 3448, 1448), sNow, sOurs).HasValue && !StripRules.Refit(new PxRect(-8, 24, 3448, 1424), sNow, sNow).HasValue,
+                    "a normal window, one on another monitor, one already fitted, or no change of the bottom: left alone");
+            }
             Check(AppBarRules.RecheckMs >= 200 && AppBarRules.RecheckMs <= 500 && AppBarRules.RecheckTries * AppBarRules.RecheckMs >= 2000 && AppBarRules.RecheckTries * AppBarRules.RecheckMs <= 4000, "the taskbar's auto-hide is asked again and rechecked every " + AppBarRules.RecheckMs + " ms for 2–4 s");
             // Числа с живой машины: экран 3440×1440, 100 %, панель задач 0,1368–3440,1440 спрятана, а автоскрытие Windows не включила
             PxRect wide = new PxRect(0, 0, 3440, 1440), held = new PxRect(0, 1368, 3440, 1440);
@@ -914,6 +1439,15 @@ namespace DevTxt.DockApp
             Check(CompactRules.Want("modern", -1) == 1 && CompactRules.Want("modern", 0) == 1, "modern turns the compact taskbar on");
             Check(CompactRules.Want("dock", 1) == 0 && CompactRules.Want("dock", -1) == 0, "dock turns it off even when Windows had it on before (it holds 24 px and refuses auto-hide)");
             Check(CompactRules.Want("both", 1) == 1 && CompactRules.Want("both", 0) == 0 && CompactRules.Want("both", -1) == -1, "both gives back what was there before the dock; nothing recorded — left alone");
+            Check(CompactRules.Target(true, "modern") == null && CompactRules.Target(true, "dock") == null && CompactRules.Target(false, "modern") == "modern", "with the top bar the compact taskbar is not touched at all (the taskbar is hidden whole)");
+            Check(!CompactRules.Restart(null, "modern", true) && !CompactRules.Restart(null, "dock", true), "starting the dock never restarts Explorer, even when the compact value had to change");
+            Check(!CompactRules.Restart("modern", null, false) && !CompactRules.Restart(null, null, false) && !CompactRules.Restart(null, "both", true), "switching the top bar on or off never restarts Explorer");
+            Check(!CompactRules.Restart("dock", "dock", true) && !CompactRules.Restart("dock", "modern", false), "same style again (TaskbarCreated, other settings) or nothing changed in the registry — no restart");
+            Check(CompactRules.Restart("dock", "modern", true) && CompactRules.Restart("modern", "both", true), "the person switched the Windows taskbar style and the value changed — Explorer restarts");
+            Check(!ExplorerRules.MayAskExit(true) && ExplorerRules.MayAskExit(false), "Explorer is never asked to exit while a Shell_TrayWnd of the dock exists");
+            Check(!ExplorerRules.MayStartShell(true, false, false, false), "no new explorer.exe while our tray window exists, even with no shell");
+            Check(!ExplorerRules.MayStartShell(false, true, false, false) && !ExplorerRules.MayStartShell(false, false, true, false) && !ExplorerRules.MayStartShell(false, false, false, true), "a shell still there in any form (taskbar, desktop window, Progman) — explorer.exe is not started");
+            Check(ExplorerRules.MayStartShell(false, false, false, false), "no shell at all and our tray window gone — explorer.exe is started");
             Check(AppBarRules.BottomPx(wide, 1300, 72) == 1300 && AppBarRules.BottomPx(wide, 1368, 0) == 1368, "another bar between the dock and the taskbar's place, or nothing held: the dock stays where it was");
             Check(AppBarRules.Height(77, 1) == 77 && AppBarRules.Height(77, 1.25) == 97 && AppBarRules.Height(77, 1.5) == 116 && AppBarRules.Height(77, 2) == 154, "the band is the dock at rest times the screen scale, rounded up: 77 → 77, 97, 116, 154");
             Check(AppBarRules.Height(76.8, 1.25) == 96 && AppBarRules.Height(0, 1) == 0 && AppBarRules.Height(77, 0) == 77 && AppBarRules.Height(77, double.NaN) == 77, "a whole number of pixels is not rounded up once more; no scale is 100 %");
@@ -997,9 +1531,9 @@ namespace DevTxt.DockApp
             Check(att.Since(chat) == -1 && Attention.Phase(-1, 0, false, 560) == AttentionPhase.None, "nobody asks: nothing to show");
             Check(!att.Flash(new IntPtr(70), new IntPtr(70), 1000) && att.Count == 0, "the window ahead does not ask (Windows does not flash it either)");
             Check(att.Flash(new IntPtr(71), new IntPtr(1), 1000) && !att.Flash(new IntPtr(71), new IntPtr(1), 1300) && att.Since(chat) == 1000, "a window asks once; asking again does not start the hops over");
-            Check(Attention.Hops >= 2 && Attention.Hops <= 3, "two or three hops");
-            Check(Attention.Phase(att.Since(chat), 1000, false, 560) == AttentionPhase.Bounce && Attention.Phase(att.Since(chat), 1000 + 3 * 560 - 1, false, 560) == AttentionPhase.Bounce, "first the icon hops");
-            Check(Attention.Phase(att.Since(chat), 1000 + 3 * 560, false, 560) == AttentionPhase.Mark && Attention.Phase(att.Since(chat), 99999, false, 560) == AttentionPhase.Mark, "then the orange dot stays");
+            Check(Attention.Hops == 1, "one gentle hop");
+            Check(Attention.Phase(att.Since(chat), 1000, false, 560) == AttentionPhase.Bounce && Attention.Phase(att.Since(chat), 1000 + 560 - 1, false, 560) == AttentionPhase.Bounce, "first the icon hops");
+            Check(Attention.Phase(att.Since(chat), 1000 + 560, false, 560) == AttentionPhase.Mark && Attention.Phase(att.Since(chat), 99999, false, 560) == AttentionPhase.Mark, "then the accent dot stays");
             Check(Attention.Phase(att.Since(chat), 1000, true, 560) == AttentionPhase.Mark, "with «Меньше движения» (or «Не беспокоить») — no hops, the dot at once");
             Check(att.Clear(new IntPtr(71)) && att.Since(chat) == -1 && !att.Clear(new IntPtr(71)), "the window came forward: the request is gone");
             att.Flash(new IntPtr(70), IntPtr.Zero, 5); att.Flash(new IntPtr(99), IntPtr.Zero, 6);

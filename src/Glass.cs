@@ -76,7 +76,22 @@ namespace DevTxt.DockApp
             // Акрил без флага своей тонировки: с ним (флаг 2) Windows 11 рисует подложку почти непрозрачной, и полоса
             // снова глухая. Слабый тёмный цвет всё же нужен — с нулевым акрил вырождается в ровную серую заливку.
             // Темноту для читаемости даёт полупрозрачный фон самой полосы.
-            Color tint = Ui.Alpha(Tokens.Dark.Bg, 0.2);
+            Tint(Ui.Alpha(Tokens.Dark.Bg, 0.2));
+            // Форма: скругление окон Windows 11 — те же 8 точек, что у полосы (Tokens.Radius.Block). Область окна
+            // (SetWindowRgn) прозрачное окно с акрилом не слушает — проверено: углы торчали из-под полосы.
+            int corner = round ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
+            DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, 4);
+        }
+
+        Color tintNow;
+        bool tinted;
+
+        // Тонировка акрила: тёмная у дока; у светлой верхней полосы — светлая (TopBar.cs). Тот же цвет второй раз не передаётся.
+        public void Tint(Color tint)
+        {
+            if (tinted && tint == tintNow) return;
+            tinted = true;
+            tintNow = tint;
             var accent = new AccentPolicy { State = ACCENT_ENABLE_ACRYLICBLURBEHIND, Flags = 0, Gradient = (uint)tint.A << 24 | (uint)tint.B << 16 | (uint)tint.G << 8 | tint.R };
             int size = Marshal.SizeOf(accent);
             IntPtr data = Marshal.AllocHGlobal(size);
@@ -87,10 +102,6 @@ namespace DevTxt.DockApp
                 SetWindowCompositionAttribute(Handle, ref cd);
             }
             finally { Marshal.FreeHGlobal(data); }
-            // Форма: скругление окон Windows 11 — те же 8 точек, что у полосы (Tokens.Radius.Block). Область окна
-            // (SetWindowRgn) прозрачное окно с акрилом не слушает — проверено: углы торчали из-под полосы.
-            int corner = round ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
-            DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, 4);
         }
 
         // Ставит подложку на экран, в точках экрана: видимая часть полосы (её низ может уйти за край окна дока).
