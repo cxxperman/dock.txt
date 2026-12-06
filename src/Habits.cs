@@ -317,7 +317,7 @@ namespace DevTxt.DockApp
 
     // ───────── Компактная панель задач Windows 11 ─────────
     // TabletPostureTaskbar: тонкая полоса с часами, которая разворачивается, когда нужна. Нужна она только в режиме
-    // «modern». При «dock» она мешает: спрятанная, она всё равно держит внизу место (24 точки свёрнутая, 72 развёрнутая)
+    // «modern» — его ведёт вид «compact» (Target). При «dock» она мешает: спрятанная, она всё равно держит внизу место (24 точки свёрнутая, 72 развёрнутая)
     // и не принимает автоскрытие, — поэтому выключается. При «both» — как было до дока (original; −1 — не записано,
     // тогда не трогаем). Ответ — нужное значение, −1 — оставить как есть.
     static class CompactRules
@@ -329,18 +329,40 @@ namespace DevTxt.DockApp
             return original >= 0 ? original : -1;
         }
 
-        // По какому режиму вести компактную панель (bar для CompactFor). null — не трогать её вовсе: с верхней полосой
-        // панель задач Windows спрятана целиком, и ради неё незачем ни писать в реестр, ни перезапускать Проводник.
-        public static string Target(bool topBar, string bar) { return topBar ? null : bar; }
+        // По какому режиму вести компактную панель (bar для CompactFor). В виде «compact» — «modern»: панель включается.
+        // null — не трогать её вовсе: в остальных видах (сейчас на доработке) панель задач Windows спрятана целиком,
+        // и ради неё незачем ни писать в реестр, ни перезапускать Проводник.
+        public static string Target(string view) { return view == "compact" ? "modern" : null; }
 
-        // Перезапускать ли Проводник ради новой компактной панели. Только когда человек сам сменил стиль панели задач
-        // в этом запуске (before — прошлый Target, null — его не было: док только запустился или стояла верхняя полоса)
-        // и значение в реестре правда поменялось. При запуске дока значение лишь записывается: применится при
-        // следующем входе в Windows или перезапуске Проводника.
-        public static bool Restart(string before, string now, bool changed)
+        // Перезапускать ли Проводник ради компактной панели: только когда значение в реестре правда пришлось поменять
+        // (CompactFor вернул true) — в том числе при запуске дока: своего окна «Shell_TrayWnd» в этом виде нет, и новому
+        // Проводнику ждать некого. Второй раз то же значение не меняется — перезапуск не повторяется по кругу.
+        public static bool Restart(string now, bool changed) { return changed && now != null; }
+    }
+
+    // ───────── Сторож оболочки ─────────
+    // В виде «compact» своей панели у дока нет: пропала панель задач Проводника — человек остаётся без неё. Её нет
+    // (TrayHost.ExplorerTray — ноль) MissingMs подряд — пора перезапустить Проводник. После попытки (своей или любой
+    // другой: Restarted) — не раньше чем через CooldownMs. Время — миллисекунды снаружи.
+    class ShellWatch
+    {
+        public const int MissingMs = 15000, CooldownMs = 60000;
+        long since = -1, last;
+        bool tried;
+
+        // Очередной взгляд (раз в секунду). true — перезапустить Проводник сейчас.
+        public bool Step(long now, bool trayPresent)
         {
-            return changed && before != null && now != null && before != now;
+            if (trayPresent) { since = -1; return false; }
+            if (since < 0) since = now;
+            if (now - since < MissingMs) return false;
+            if (tried && now - last < CooldownMs) return false;
+            Restarted(now);
+            return true;
         }
+
+        // Проводник перезапустили (кнопкой, ради компактной панели или сторожем): отсчёт начинается заново
+        public void Restarted(long now) { tried = true; last = now; since = -1; }
     }
 
     // ───────── Перезапуск Проводника ─────────
@@ -351,12 +373,12 @@ namespace DevTxt.DockApp
         // Можно ли попросить Проводник закрыться
         public static bool MayAskExit(bool ownTray) { return !ownTray; }
 
-        // Можно ли запустить новый explorer.exe: только когда оболочки нет совсем (ни панели задач Проводника, ни окна
-        // рабочего стола, ни Progman) и нашего окна трея нет. Иначе — оставить как есть: оболочка жива (новый explorer.exe
-        // лишь открыл бы папку) или наше окно ещё стоит на дороге.
-        public static bool MayStartShell(bool ownTray, bool explorerTray, bool shellWindow, bool progman)
+        // Можно ли запустить новый explorer.exe после того, как прежний завершён: только когда оболочку не подняла сама
+        // Windows (нет ни панели задач Проводника, ни нового explorer.exe — freshExplorer) и нашего окна трея нет.
+        // Иначе — оставить как есть: новый explorer.exe поверх живого лишь открыл бы папку или завис бы на нашем окне.
+        public static bool MayStartShell(bool ownTray, bool explorerTray, bool freshExplorer)
         {
-            return !ownTray && !explorerTray && !shellWindow && !progman;
+            return !ownTray && !explorerTray && !freshExplorer;
         }
     }
 

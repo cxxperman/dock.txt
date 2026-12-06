@@ -291,7 +291,7 @@ namespace DevTxt.DockApp
     // с экрана из-за игры и когда счётчику можно выскочить. Здесь только правила; в хаб их отдаёт DockHub.
     static class FamilyRules
     {
-        public const string TrayAutoHide = "autoHide", TraySettings = "settings", KeyApps = "winKey", KeyDigits = "winDigits";
+        public const string TrayAutoHide = "autoHide", TraySettings = "settings", TrayRestart = "restartExplorer", KeyApps = "winKey", KeyDigits = "winDigits";
         // Страница дока в core.txt: команда show через хаб и ключ --page, если core.txt приходится запускать
         public const string CorePage = "app:dock";
         // Столько миллисекунд после смены окна впереди док при core.txt уходит и по своей проверке: core.txt мог ещё не сказать
@@ -300,12 +300,15 @@ namespace DevTxt.DockApp
         // Пункты дока в меню core.txt в трее. Своего окна у дока нет, поэтому «Открыть» нет; автозапуск, обновления,
         // «Не беспокоить» и выход — общие пункты core.txt. «Настройки» открывают страницу дока в core.txt.
         // onScreen — док стоит внизу экрана; при компактной панели Windows его не видно, и «Автоскрытие» недоступно.
-        public static List<TrayItem> Tray(bool autoHide, bool onScreen, Action toggleAutoHide, Action settings)
+        // «Перезапустить Проводник» — выход для тех, у кого пропала панель задач или рабочий стол (тот же перезапуск,
+        // что и кнопка на странице дока).
+        public static List<TrayItem> Tray(bool autoHide, bool onScreen, Action toggleAutoHide, Action settings, Action restartExplorer)
         {
             return new List<TrayItem>
             {
                 new TrayItem(TrayAutoHide, "Автоскрытие", autoHide, onScreen, toggleAutoHide),
-                new TrayItem(TraySettings, "Настройки", null, settings)
+                new TrayItem(TraySettings, "Настройки", null, settings),
+                new TrayItem(TrayRestart, "Перезапустить Проводник", null, restartExplorer)
             };
         }
 
@@ -506,23 +509,31 @@ namespace DevTxt.DockApp
         public bool AutoHide = false, Magnify = false, ShowRunning = true, Bin = true;   // Bin — корзина metla.txt в правом конце дока
         // Что внизу экрана: «both» — dock.txt над панелью задач Windows (как было всегда), «dock» — только dock.txt,
         // панель Windows спрятана; «modern» — только компактная панель задач Windows, дока не видно.
+        // Пока открыт только вид «compact», Bar ничего не решает: внизу всегда компактная панель Windows (LiveBar).
+        // Ключ «bar» по-прежнему читается и принимается, но вернуть им док вместо панели задач нельзя (Apply).
         public string Bar = "both";
         public static readonly string[] Bars = { "dock", "modern", "both" };
-        public bool ReplaceTaskbar { get { return Bar == "dock" || View == "dock" || FullSwap; } }
+        public bool ReplaceTaskbar { get { return !Compact && (Bar == "dock" || View == "dock" || FullSwap); } }
         // Верхняя полоса на экране и трей в ней работает (TrayHost.cs): тогда она с доком целиком заменяет панель задач
         // Windows, что бы ни было выбрано в Bar. Не настройка — состояние этого запуска, в state.json не пишется.
         public bool FullSwap;
-        // Что внизу на самом деле: при полной замене — «dock»
-        public string LiveBar { get { return FullSwap || View == "dock" ? "dock" : Bar; } }
+        // Что внизу на самом деле: в виде «compact» — только компактная панель Windows («modern»), при полной замене — «dock»
+        public string LiveBar { get { return Compact ? "modern" : FullSwap || View == "dock" ? "dock" : Bar; } }
         public bool WinKey = true;   // кнопка Windows открывает меню дока (только когда dock.txt вместо панели задач)
-        // Вид: «topbar» — верхняя полоса (TopBar.cs), «panel» — панель внизу, как свёрнутая панель задач Windows 11 для
-        // планшетов (тонкая полоса с ручкой, разворачивается под курсором, тоже TopBar.cs), «dock» — плавающий док внизу
-        // (DockWindow). По умолчанию — панель. Прежний переключатель topBar читается как «topbar».
-        public string View = "panel";
-        public static readonly string[] Views = { "topbar", "panel", "dock" };
+        // Вид: «compact» — компактная панель задач Windows 11 (TabletPostureTaskbar: тонкая полоса с часами, которая
+        // разворачивается), своего на экране у дока нет; «topbar» — верхняя полоса (TopBar.cs), «panel» — панель внизу
+        // с ручкой (тоже TopBar.cs), «dock» — плавающий док внизу (DockWindow). Пока открыт только «compact» (OpenViews):
+        // остальные на доработке — в настройках они есть, но включить их нельзя, и любой сохранённый вид (и прежний
+        // переключатель topBar) читается как «compact».
+        public string View = "compact";
+        public static readonly string[] Views = { "compact", "topbar", "panel", "dock" };
+        public static readonly string[] OpenViews = { "compact" };
+        public const string Rework = "Этот вид пока на доработке";
+        public static bool IsOpen(string view) { return Array.IndexOf(OpenViews, view) >= 0; }
+        public bool Compact { get { return View == "compact"; } }
         public bool TopBar { get { return View == "topbar"; } }
-        // Полоса и панель — одно окно TopBarWindow; док внизу — только в виде «dock»
-        public bool BarView { get { return View != "dock"; } }
+        // Полоса и панель — одно окно TopBarWindow; док внизу — только в виде «dock»; в «compact» — ничего своего
+        public bool BarView { get { return View == "topbar" || View == "panel"; } }
         public bool TopBarAutoHide = false;   // полоса уезжает вверх и не держит места у Windows; появляется от верхнего края
         public int Size = 48;
         // Виджеты и счётчики: ключ настройки → включено. Порядок — тот, в котором они идут на странице настроек.
@@ -583,7 +594,7 @@ namespace DevTxt.DockApp
                 Bar = Array.IndexOf(Bars, bar) >= 0 ? bar : Flag(s, "replaceTaskbar", false) ? "dock" : "both";   // прежняя настройка — переключатель
                 WinKey = Flag(s, "winKey", WinKey);
                 string view = Str(s, "view");
-                View = Array.IndexOf(Views, view) >= 0 ? view : Flag(s, "topBar", false) ? "topbar" : "panel";   // прежний переключатель полосы
+                View = IsOpen(view) ? view : "compact";   // закрытые на доработку виды и прежний переключатель topBar — «compact»
                 TopBarAutoHide = Flag(s, "topBarAutoHide", TopBarAutoHide);
                 foreach (string k in WidgetKeys) Flags[k] = Flag(s, k, DefaultOn(k));
                 if (!Flag(s, IslandMark, false))
@@ -656,23 +667,33 @@ namespace DevTxt.DockApp
 
         static int Clamp(double v) { return (int)Math.Max(MinSize, Math.Min(MaxSize, Math.Round(v))); }
 
+        // Кнопка «Перезапустить Проводник» на странице дока в core.txt (settings.run)
+        public const string RestartKey = "restartExplorer";
+
+        // Название вида — одно для страницы в core.txt и меню дока. Закрытые на доработку — с припиской.
+        public static string ViewLabel(string view)
+        {
+            string name = view == "compact" ? "Компактная панель Windows" : view == "topbar" ? "Верхняя полоса" : view == "dock" ? "Док" : "Панель";
+            return IsOpen(view) ? name : name + " — на доработке";
+        }
+
         // Описание настроек — в том виде, в каком его ждёт core.txt (kit.txt, hub/PROTOCOL.md, «Настройки приложения»)
         public Dictionary<string, object> Describe()
         {
             var taskbar = new object[]
             {
                 HubLink.Msg("key", "view", "type", "choice", "label", "Вид",
-                    "hint", "Панель — тонкая полоса внизу с ручкой посередине: подведите к ней курсор, и она развернётся в панель задач (как свёрнутая панель задач Windows 11 для планшетов). Верхняя полоса — по верху экрана, посередине место для острова kapsula.txt. Док — плавающий док внизу посередине. Панель задач Windows в любом виде спрятана; вид меняется сразу, без перезапуска Проводника",
-                    "value", View, "options", new object[] { HubLink.Msg("value", "topbar", "label", "Верхняя полоса"), HubLink.Msg("value", "panel", "label", "Панель"), HubLink.Msg("value", "dock", "label", "Док") }),
-                HubLink.Msg("key", "winKey", "type", "switch", "label", "Кнопка Windows открывает меню дока", "hint", "Вместо «Пуска» — библиотека программ kapsula.txt или меню приложений дока. Сочетания вроде Win+E и Win+D работают как обычно", "value", WinKey),
-                HubLink.Msg("key", "topBarAutoHide", "type", "switch", "label", "Автоскрытие верхней полосы",
-                    "hint", "Полоса уезжает вверх и возвращается, когда курсор касается верхнего края экрана; места у окон она тогда не занимает. Только для вида «Верхняя полоса»", "value", TopBarAutoHide)
+                    "hint", "Компактная панель Windows — родная панель задач Windows 11 в тонком виде: узкая полоса с часами внизу, которая разворачивается, когда нужна. Верхняя полоса, панель и док пока на доработке — выбрать их нельзя",
+                    "value", View, "options", new object[] { HubLink.Msg("value", "compact", "label", ViewLabel("compact")), HubLink.Msg("value", "topbar", "label", ViewLabel("topbar")),
+                        HubLink.Msg("value", "panel", "label", ViewLabel("panel")), HubLink.Msg("value", "dock", "label", ViewLabel("dock")) }),
+                // Кнопка: core.txt присылает settings.run с этим ключом (DockHub) — Проводник перезапускается всегда, без условий
+                HubLink.Msg("key", RestartKey, "type", "action", "label", "Перезапустить Проводник", "button", "Перезапустить",
+                    "hint", "Если пропала панель задач или рабочий стол — Проводник закроется и запустится заново. Открытые папки закроются, программы останутся")
             };
+            // Автоскрытие и увеличение дока, кнопка Windows и автоскрытие верхней полосы нужны только видам на доработке —
+            // пока их на странице нет (ключи по-прежнему принимаются: Apply)
             var items = new object[]
             {
-                // «дока» — чтобы не спутать с автоскрытием острова kapsula.txt; в меню дока и в трее под его именем — просто «Автоскрытие»
-                HubLink.Msg("key", "autoHide", "type", "switch", "label", "Автоскрытие дока", "hint", "Док уезжает за нижний край экрана и возвращается, когда курсор касается этого края. Только для вида «Док»", "value", AutoHide),
-                HubLink.Msg("key", "magnify", "type", "switch", "label", "Увеличение под курсором", "hint", "Значки рядом с курсором плавно растут, док остаётся посередине. Только для вида «Док»", "value", Magnify),
                 HubLink.Msg("key", "showRunning", "type", "switch", "label", "Показывать запущенные", "hint", "После закреплённых приложений идут те, у которых сейчас открыто окно", "value", ShowRunning),
                 HubLink.Msg("key", "bin", "type", "switch", "label", "Корзина в доке", "hint", "Бак в правом конце дока, как на Mac: сколько лежит в корзине Windows и её меню; брошенные на бак файлы уходят в корзину. Нужна metla.txt", "value", Bin),
                 HubLink.Msg("key", "size", "type", "slider", "label", "Размер значков", "value", Size, "min", MinSize, "max", MaxSize, "step", 2, "unit", "px"),
@@ -711,12 +732,14 @@ namespace DevTxt.DockApp
             {
                 string v = value as string;
                 if (Array.IndexOf(Bars, v) < 0) throw new Exception("нужно одно из: dock, modern, both");
+                if (v != "modern") throw new Exception(Rework);   // док вместо панели задач или над ней — на доработке
                 Bar = v;
             }
             else if (key == "view")
             {
                 string v = value as string;
-                if (Array.IndexOf(Views, v) < 0) throw new Exception("нужно одно из: topbar, panel, dock");
+                if (Array.IndexOf(Views, v) < 0) throw new Exception("нужно одно из: compact, topbar, panel, dock");
+                if (!IsOpen(v)) throw new Exception(Rework);
                 View = v;
             }
             else if (key == "autostart")
@@ -731,7 +754,7 @@ namespace DevTxt.DockApp
                 if (!(value is bool)) throw new Exception("нужно «да» или «нет»");
                 bool on = (bool)value;
                 if (key == "autoHide") AutoHide = on; else if (key == "magnify") Magnify = on; else if (key == "showRunning") ShowRunning = on; else if (key == "bin") Bin = on;
-                else if (key == "winKey") WinKey = on; else if (key == "topBar") { if (on) View = "topbar"; else if (View == "topbar") View = "panel"; } else if (key == "topBarAutoHide") TopBarAutoHide = on; else Flags[key] = on;
+                else if (key == "winKey") WinKey = on; else if (key == "topBar") { if (on) throw new Exception(Rework); } else if (key == "topBarAutoHide") TopBarAutoHide = on; else Flags[key] = on;
             }
             else throw new Exception("такой настройки нет");
             Save();

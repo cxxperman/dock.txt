@@ -78,6 +78,8 @@ namespace DevTxt.DockApp
             DockHub.TestHook = Array.IndexOf(args, "--testhook") >= 0;
             // Запуск вместе с Windows пишется в реестр только настоящим доком; в снимках и проверках — только в памяти
             Autostart.Live = !demo && !headless && shot == null;
+            // Так же — компактная панель в реестре и перезапуск Проводника
+            TaskbarSwap.Live = Autostart.Live;
 
             bool created = true;
             Mutex mutex = null;
@@ -298,14 +300,18 @@ namespace DevTxt.DockApp
                 a.PinItem(items[4]);
                 a.Apply("autoHide", true);
                 a.Apply("size", 61.4);
-                a.Apply("bar", "dock");
+                bool reworkBar = false;
+                try { a.Apply("bar", "dock"); } catch (Exception e) { reworkBar = e.Message == Store.Rework; }
+                Check(reworkBar, "the dock in place of the taskbar is on rework: settings.set bar=dock is refused with «" + Store.Rework + "»");
+                a.Bar = "dock"; a.Save();   // а записанное прежней версией читается как есть
                 a.Apply("winKey", false);
                 var b = new Store(dir);
                 Check(b.Load(), "state file is read back");
                 Check(b.Pins.Count == 2 && b.Pins[0].Name == "Чат" && b.Pins[0].Link == @"C:\l\Chat.lnk" && b.Pins[0].Args == "--processStart Chat.exe" && b.Pins[0].Icon == @"C:\Chat\app.ico,0", "a pin keeps its name, link, arguments and icon");
                 Check(b.Pins.Count == 2 && b.Pins[1].Path == @"C:\Tools\term.exe" && b.Pins[1].Name == "name:term.exe", "pinning a running app once adds it once; a Store frame is not pinned");
                 Check(b.AutoHide && !b.Magnify && b.ShowRunning && b.Size == 61, "settings are read back");
-                Check(b.ReplaceTaskbar && b.Bar == "dock" && !b.WinKey, "the bottom bar choice and the Windows key setting are read back");
+                Check(b.Bar == "dock" && !b.WinKey, "the bottom bar choice and the Windows key setting are read back");
+                Check(b.Compact && !b.ReplaceTaskbar && b.LiveBar == "modern", "…but in the «compact» view a stored bar=dock does not bring the dock in place of the taskbar back");
                 bool badBar = false;
                 try { b.Apply("bar", "left"); } catch { badBar = true; }
                 Check(badBar && b.Bar == "dock", "an unknown bottom bar is refused");
@@ -455,20 +461,28 @@ namespace DevTxt.DockApp
             var d = s.Describe();
             var groups = d["groups"] as object[];
             var list = groups != null && groups.Length == 3 ? ((Dictionary<string, object>)groups[0])["items"] as object[] : null;
-            Check(list != null && list.Length == 6, "the first group has six settings");
+            Check(list != null && list.Length == 4, "the first group has four settings");
             var tgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[1] : null;
             var tlist = tgroup != null ? tgroup["items"] as object[] : null;
-            Check(tgroup != null && (string)tgroup["title"] == "Вид и панель задач" && tlist != null && tlist.Length == 3
-                && (string)((Dictionary<string, object>)tlist[1])["key"] == "winKey", "the second group is «Вид и панель задач»: the view, then the Windows key");
-            var top = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[0] : null;
+            Check(tgroup != null && (string)tgroup["title"] == "Вид и панель задач" && tlist != null && tlist.Length == 2, "the second group is «Вид и панель задач»: the view and the Explorer restart button");
+            var top = tlist != null && tlist.Length == 2 ? (Dictionary<string, object>)tlist[0] : null;
             string viewOptions = "";
-            if (top != null && top["options"] is object[]) foreach (Dictionary<string, object> o in (object[])top["options"]) viewOptions += o["value"] + "=" + o["label"] + " ";
-            Check(top != null && (string)top["key"] == "view" && (string)top["type"] == "choice" && (string)top["label"] == "Вид" && (string)top["value"] == "panel" && !top.ContainsKey("section")
-                && viewOptions == "topbar=Верхняя полоса panel=Панель dock=Док ", "…«Вид: Верхняя полоса / Панель / Док», «Панель» for a new install, got " + viewOptions);
+            if (top != null && top["options"] is object[]) foreach (Dictionary<string, object> o in (object[])top["options"]) viewOptions += o["value"] + "=" + o["label"] + "|";
+            Check(top != null && (string)top["key"] == "view" && (string)top["type"] == "choice" && (string)top["label"] == "Вид" && (string)top["value"] == "compact" && !top.ContainsKey("section")
+                && viewOptions == "compact=Компактная панель Windows|topbar=Верхняя полоса — на доработке|panel=Панель — на доработке|dock=Док — на доработке|",
+                "…«Вид»: four options, the compact Windows taskbar first and for a new install, the rest on rework, got " + viewOptions);
+            Check(((string)top["hint"]).Contains("на доработке"), "the view hint says the other views are on rework");
             Check(!new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(d).Contains("\"key\":\"bar\""), "the old bottom-bar choice (dock.txt over the Windows taskbar, the compact Windows taskbar) is no longer offered");
-            var topHide = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[2] : null;
-            Check(topHide != null && (string)topHide["key"] == "topBarAutoHide" && (string)topHide["type"] == "switch" && topHide["value"] is bool && !(bool)topHide["value"] && !topHide.ContainsKey("section"),
-                "…and its auto-hide, a switch that is off by default");
+            string hiddenKeys = "";
+            foreach (object g in groups) foreach (Dictionary<string, object> it in (object[])((Dictionary<string, object>)g)["items"])
+                if (Array.IndexOf(new[] { "autoHide", "magnify", "winKey", "topBarAutoHide" }, (string)it["key"]) >= 0) hiddenKeys += it["key"] + " ";
+            Check(hiddenKeys == "", "settings only the views on rework need (auto-hide, magnification, the Windows key, top bar auto-hide) are not on the page, got " + hiddenKeys);
+            var restartBtn = tlist != null && tlist.Length == 2 ? (Dictionary<string, object>)tlist[1] : null;
+            Check(restartBtn != null && (string)restartBtn["key"] == Store.RestartKey && Store.RestartKey == "restartExplorer" && (string)restartBtn["type"] == "action" && (string)restartBtn["label"] == "Перезапустить Проводник"
+                && (string)restartBtn["button"] == "Перезапустить" && ((string)restartBtn["hint"]).Length > 0 && !restartBtn.ContainsKey("value"), "…and «Перезапустить Проводник», an action button (settings.run restartExplorer)");
+            bool buttonRefused = false;
+            try { s.Apply(Store.RestartKey, true); } catch { buttonRefused = true; }
+            Check(buttonRefused, "the restart button is not a setting: settings.set refuses it");
             var wgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[2] : null;
             var wlist = wgroup != null ? wgroup["items"] as object[] : null;
             Check(wgroup != null && (string)wgroup["title"] == "Виджеты" && wlist != null && wlist.Length == 7, "the third group is «Виджеты» with six widgets and the unread counters");
@@ -489,18 +503,18 @@ namespace DevTxt.DockApp
                 Check(offByDefault == "widgetMusic widgetCalendar widgetWeather " && islandHints == offByDefault, "music, calendar and weather are off by default and their hints say the island kapsula.txt shows the same; volume, battery, clock and badges stay on, got " + offByDefault + "/ " + islandHints);
                 Check(fromKapsula == "widgetMusic widgetCalendar widgetWeather badges ", "the hints still say these widgets need data from kapsula.txt (without it they stay empty), got " + fromKapsula);
             }
-            if (list != null && list.Length == 6)
+            if (list != null && list.Length == 4)
             {
                 string keys = "", types = "";
                 foreach (Dictionary<string, object> it in list) { keys += it["key"] + " "; types += it["type"] + " "; Check(it.ContainsKey("label") && it.ContainsKey("value"), "every setting has a label and a value"); }
-                Check(keys == "autoHide magnify showRunning bin size autostart " && types == "switch switch switch switch slider switch ", "four switches (the bin among them), the size slider and autostart, got " + keys + "/ " + types);
-                var size = (Dictionary<string, object>)list[4];
+                Check(keys == "showRunning bin size autostart " && types == "switch switch slider switch ", "two switches (the bin among them), the size slider and autostart, got " + keys + "/ " + types);
+                var size = (Dictionary<string, object>)list[2];
                 Check((int)size["min"] == 36 && (int)size["max"] == 72 && (int)size["value"] == 48, "icon size runs from 36 to 72 and starts at 48");
-                var auto = (Dictionary<string, object>)list[5];
+                var auto = (Dictionary<string, object>)list[3];
                 Check((string)auto["label"] == "Запускать вместе с Windows" && (string)auto["section"] == "startup" && !(bool)auto["value"], "«Запускать вместе с Windows» goes to «Общие» → «Запуск и обновления» in core.txt and is off by default");
             }
             string json = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(d);
-            Check(json.StartsWith("{\"groups\":[{\"title\":\"\",\"items\":[{\"key\":\"autoHide\",\"type\":\"switch\""), "the description serialises the way the protocol shows it");
+            Check(json.StartsWith("{\"groups\":[{\"title\":\"\",\"items\":[{\"key\":\"showRunning\",\"type\":\"switch\""), "the description serialises the way the protocol shows it");
             s.Apply("magnify", false);
             s.Apply("size", 100);
             Check(!s.Magnify && s.Size == 72, "settings.set applies, size is kept within limits");
@@ -539,21 +553,35 @@ namespace DevTxt.DockApp
             Check(refused && Autostart.IsOn(), "the autostart switch does not take text");
             s.Apply("autostart", false);
             Check(!Autostart.IsOn() && !FirstItem(s, "autostart"), "…and off again");
-            s.Apply("topBar", true);
-            Check(s.TopBar, "settings.set topBar=true turns the top bar on");
-            refused = false;
-            try { s.Apply("topBar", "yes"); } catch { refused = true; }
-            Check(refused && s.TopBar, "the top bar switch does not take text");
-            s.Apply("topBar", false);
-            Check(s.View == "panel", "the old topBar switch turned off falls back to «Панель»");
-            s.Apply("view", "dock");
-            Check(s.View == "dock" && s.ReplaceTaskbar && !s.BarView && s.LiveBar == "dock", "settings.set view=dock: the floating dock replaces the taskbar");
-            s.Apply("view", "topbar");
-            Check(s.TopBar && s.BarView, "settings.set view=topbar: the top bar");
+            // ── Виды: открыт только «compact», остальные на доработке ──
+            Check(s.View == "compact" && s.Compact && !s.TopBar && !s.BarView && !s.ReplaceTaskbar && s.LiveBar == "modern",
+                "«compact»: no top bar, no panel, no dock in place of the taskbar; at the bottom only the compact Windows taskbar");
+            Check(Presence.Away(false, s.LiveBar, false), "…so the dock window stays away");
+            foreach (string closed in new[] { "topbar", "panel", "dock" })
+            {
+                string message = null;
+                try { s.Apply("view", closed); } catch (Exception e) { message = e.Message; }
+                Check(message == "Этот вид пока на доработке" && s.View == "compact", "settings.set view=" + closed + " is refused: «Этот вид пока на доработке», got " + message);
+            }
             refused = false;
             try { s.Apply("view", "bottom"); } catch { refused = true; }
-            Check(refused && s.View == "topbar", "an unknown view is refused");
-            s.Apply("view", "panel");
+            Check(refused && s.View == "compact", "an unknown view is refused");
+            s.Apply("view", "compact");
+            Check(s.View == "compact", "settings.set view=compact is accepted");
+            refused = false;
+            try { s.Apply("topBar", true); } catch (Exception e) { refused = e.Message == Store.Rework; }
+            Check(refused && s.View == "compact", "the old topBar switch cannot turn the top bar on either");
+            s.Apply("topBar", false);
+            Check(s.View == "compact", "the old topBar switch turned off changes nothing");
+            refused = false;
+            try { s.Apply("topBar", "yes"); } catch { refused = true; }
+            Check(refused, "the top bar switch does not take text");
+            refused = false;
+            try { s.Apply("bar", "both"); } catch (Exception e) { refused = e.Message == Store.Rework; }
+            Check(refused, "settings.set bar=both is on rework too");
+            s.Apply("bar", "modern");
+            Check(s.Bar == "modern" && s.LiveBar == "modern" && !s.ReplaceTaskbar, "settings.set bar=modern is accepted");
+            Check(Store.Views.Length == 4 && Store.Views[0] == "compact" && Store.OpenViews.Length == 1 && Store.IsOpen("compact") && !Store.IsOpen("panel"), "four views, only «compact» open");
             ViewChecks();
             More();
             TopBarChecks();
@@ -579,17 +607,23 @@ namespace DevTxt.DockApp
                 string f = Path.Combine(dir, "state.json");
                 File.WriteAllText(f, "{\"settings\":{\"topBar\":true}}");
                 var a = new Store(dir); a.Load();
-                Check(a.View == "topbar", "a file with the old top bar switched on opens in «Верхняя полоса»");
+                Check(a.View == "compact", "a file with the old top bar switched on opens in «compact» (the top bar is on rework)");
                 File.WriteAllText(f, "{\"settings\":{\"topBar\":false,\"bar\":\"both\"}}");
                 var b = new Store(dir); b.Load();
-                Check(b.View == "panel", "a file from before the views (the bottom dock) opens in «Панель»: the old dock is not brought back by itself");
-                b.View = "dock"; b.Save();
+                Check(b.View == "compact", "a file from before the views (the bottom dock) opens in «compact»: the old dock is not brought back by itself");
+                foreach (string stored in new[] { "topbar", "panel", "dock", "nonsense" })
+                {
+                    File.WriteAllText(f, "{\"settings\":{\"view\":\"" + stored + "\",\"bar\":\"dock\"}}");
+                    var r = new Store(dir); r.Load();
+                    Check(r.View == "compact" && !r.ReplaceTaskbar && r.LiveBar == "modern", "a stored view «" + stored + "» is read as «compact» for now, and bar=dock does not bring the dock back");
+                }
+                b.Save();
                 var c = new Store(dir); c.Load();
-                Check(c.View == "dock", "the chosen view is read back");
-                Check(File.ReadAllText(f).Contains("\"view\":\"dock\"") && File.ReadAllText(f).Contains("\"topBar\":false"), "state.json keeps the view and, for older versions, the topBar switch");
+                Check(c.View == "compact", "the chosen view is read back");
+                Check(File.ReadAllText(f).Contains("\"view\":\"compact\"") && File.ReadAllText(f).Contains("\"topBar\":false"), "state.json keeps the view and, for older versions, the topBar switch");
             }
             finally { try { Directory.Delete(dir, true); } catch { } }
-            Check(new Store(null).View == "panel" && !new Store(null).Magnify, "a new install starts in «Панель»; magnification in «Док» is off until asked for");
+            Check(new Store(null).View == "compact" && !new Store(null).Magnify, "a new install starts in «compact» (the native compact Windows taskbar); magnification in «Док» is off until asked for");
 
             // ── «Панель»: развернуть и свернуть ──
             Check(!PanelRules.Expanded(false, false, false, false, false, 9999), "collapsed and the cursor elsewhere: stays collapsed");
@@ -647,7 +681,7 @@ namespace DevTxt.DockApp
                 "the dash: none when not running, short when running, long (and accent) for the active window");
             Check(PanelRules.Dash(true, true) == TopBarRules.Pill(true, true) && PanelRules.Dash(true, false) == TopBarRules.Pill(true, false), "the same dash rule as the top bar: one logic, two layouts");
             Check(TopBarRules.PanelPressScale >= 0.86 && TopBarRules.PanelPressScale <= 0.9 && TopBarRules.PanelCellW == 44 && TopBarRules.PanelIconPx == 24, "panel cells 44 wide with 24-point icons, pressed to 0.88");
-            Check(DockWindow.ViewLabel("topbar") == "Верхняя полоса" && DockWindow.ViewLabel("panel") == "Панель" && DockWindow.ViewLabel("dock") == "Док", "the dock menu names the views like core.txt");
+            Check(DockWindow.ViewLabel("compact") == "Компактная панель Windows" && DockWindow.ViewLabel("topbar") == "Верхняя полоса — на доработке" && DockWindow.ViewLabel("panel") == "Панель — на доработке" && DockWindow.ViewLabel("dock") == "Док — на доработке", "the dock menu names the views like core.txt");
             DockViewChecks();
         }
 
@@ -1210,10 +1244,10 @@ namespace DevTxt.DockApp
             Check(wjson == "{\"shown\":[\"volume\",\"clock\"],\"badges\":[{\"name\":\"Steam\",\"count\":12,\"text\":\"9+\"}]}", "dock.widgets lists shown widgets and badges, got " + wjson);
 
             // ── Семья: пункты в трее core.txt, горячие клавиши, «Не беспокоить» ──
-            int toggled = 0, opened = 0;
-            List<TrayItem> tray = FamilyRules.Tray(false, true, delegate { toggled++; }, delegate { opened++; });
+            int toggled = 0, opened = 0, restarted = 0;
+            List<TrayItem> tray = FamilyRules.Tray(false, true, delegate { toggled++; }, delegate { opened++; }, delegate { restarted++; });
             string trayJson = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(tray.ConvertAll<object>(delegate(TrayItem t) { return t.ToData(); }));
-            Check(trayJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":false},{\"key\":\"settings\",\"label\":\"Настройки\"}]", "dock.tray: «Автоскрытие» with a check mark and «Настройки», got " + trayJson);
+            Check(trayJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":false},{\"key\":\"settings\",\"label\":\"Настройки\"},{\"key\":\"restartExplorer\",\"label\":\"Перезапустить Проводник\"}]", "dock.tray: «Автоскрытие» with a check mark, «Настройки» and «Перезапустить Проводник», got " + trayJson);
             Check(tray.Count <= Family.MaxTray && !tray.Exists(delegate(TrayItem t) { return t.Key == "show"; }), "no more than four items and no «Открыть»: the dock has no window of its own");
             bool shared = false;
             foreach (TrayItem t in tray)
@@ -1224,11 +1258,12 @@ namespace DevTxt.DockApp
             Check(!shared, "autostart, updates, do-not-disturb, «Открыть core.txt», exit and the app name are left to core.txt's own menu");
             tray[0].Run();
             tray[1].Run();
-            Check(toggled == 1 && opened == 1, "tray.run autoHide toggles auto-hide, tray.run settings opens core.txt");
-            Check(FamilyRules.Tray(true, true, null, null)[0].Check == true && FamilyRules.Tray(false, true, null, null)[0].Check == false && FamilyRules.Tray(true, true, null, null)[1].Check == null, "the check mark follows the auto-hide setting; «Настройки» is a plain action");
-            List<TrayItem> compact = FamilyRules.Tray(true, false, null, null);
+            tray[2].Run();
+            Check(toggled == 1 && opened == 1 && restarted == 1, "tray.run autoHide toggles auto-hide, tray.run settings opens core.txt, tray.run restartExplorer restarts Explorer");
+            Check(FamilyRules.Tray(true, true, null, null, null)[0].Check == true && FamilyRules.Tray(false, true, null, null, null)[0].Check == false && FamilyRules.Tray(true, true, null, null, null)[1].Check == null, "the check mark follows the auto-hide setting; «Настройки» is a plain action");
+            List<TrayItem> compact = FamilyRules.Tray(true, false, null, null, null);
             string compactJson = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(compact.ConvertAll<object>(delegate(TrayItem t) { return t.ToData(); }));
-            Check(!compact[0].Enabled && compact[1].Enabled && tray[0].Enabled && compactJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":true,\"enabled\":false},{\"key\":\"settings\",\"label\":\"Настройки\"}]",
+            Check(!compact[0].Enabled && compact[1].Enabled && tray[0].Enabled && compactJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":true,\"enabled\":false},{\"key\":\"settings\",\"label\":\"Настройки\"},{\"key\":\"restartExplorer\",\"label\":\"Перезапустить Проводник\"}]",
                 "with the compact Windows bar the dock is not on screen: «Автоскрытие» is shown but greyed out, «Настройки» still work, got " + compactJson);
             Check(FamilyRules.CorePage == "app:dock", "«Настройки» open the dock's own page in core.txt");
             List<KeyInfo> keys = FamilyRules.Keys(true, true);
@@ -1439,15 +1474,27 @@ namespace DevTxt.DockApp
             Check(CompactRules.Want("modern", -1) == 1 && CompactRules.Want("modern", 0) == 1, "modern turns the compact taskbar on");
             Check(CompactRules.Want("dock", 1) == 0 && CompactRules.Want("dock", -1) == 0, "dock turns it off even when Windows had it on before (it holds 24 px and refuses auto-hide)");
             Check(CompactRules.Want("both", 1) == 1 && CompactRules.Want("both", 0) == 0 && CompactRules.Want("both", -1) == -1, "both gives back what was there before the dock; nothing recorded — left alone");
-            Check(CompactRules.Target(true, "modern") == null && CompactRules.Target(true, "dock") == null && CompactRules.Target(false, "modern") == "modern", "with the top bar the compact taskbar is not touched at all (the taskbar is hidden whole)");
-            Check(!CompactRules.Restart(null, "modern", true) && !CompactRules.Restart(null, "dock", true), "starting the dock never restarts Explorer, even when the compact value had to change");
-            Check(!CompactRules.Restart("modern", null, false) && !CompactRules.Restart(null, null, false) && !CompactRules.Restart(null, "both", true), "switching the top bar on or off never restarts Explorer");
-            Check(!CompactRules.Restart("dock", "dock", true) && !CompactRules.Restart("dock", "modern", false), "same style again (TaskbarCreated, other settings) or nothing changed in the registry — no restart");
-            Check(CompactRules.Restart("dock", "modern", true) && CompactRules.Restart("modern", "both", true), "the person switched the Windows taskbar style and the value changed — Explorer restarts");
+            Check(CompactRules.Target("compact") == "modern" && CompactRules.Want(CompactRules.Target("compact"), -1) == 1 && CompactRules.Want(CompactRules.Target("compact"), 0) == 1,
+                "the «compact» view leads the compact taskbar as «modern»: TabletPostureTaskbar = 1");
+            Check(CompactRules.Target("topbar") == null && CompactRules.Target("panel") == null && CompactRules.Target("dock") == null && CompactRules.Target(null) == null, "the views on rework (the taskbar hidden whole) never touch the compact taskbar");
+            Check(CompactRules.Restart("modern", true), "the compact value had to change — Explorer restarts, at dock start too (no own Shell_TrayWnd to wait for)");
+            Check(!CompactRules.Restart("modern", false) && !CompactRules.Restart(null, false) && !CompactRules.Restart(null, true), "nothing changed in the registry (TaskbarCreated after the restart, other settings) — no restart, so no loop");
             Check(!ExplorerRules.MayAskExit(true) && ExplorerRules.MayAskExit(false), "Explorer is never asked to exit while a Shell_TrayWnd of the dock exists");
-            Check(!ExplorerRules.MayStartShell(true, false, false, false), "no new explorer.exe while our tray window exists, even with no shell");
-            Check(!ExplorerRules.MayStartShell(false, true, false, false) && !ExplorerRules.MayStartShell(false, false, true, false) && !ExplorerRules.MayStartShell(false, false, false, true), "a shell still there in any form (taskbar, desktop window, Progman) — explorer.exe is not started");
-            Check(ExplorerRules.MayStartShell(false, false, false, false), "no shell at all and our tray window gone — explorer.exe is started");
+            Check(!ExplorerRules.MayStartShell(true, false, false), "no new explorer.exe while our tray window exists, even with no shell");
+            Check(!ExplorerRules.MayStartShell(false, true, false) && !ExplorerRules.MayStartShell(false, false, true), "Windows brought the shell back itself (a taskbar of Explorer, or a new explorer.exe) — explorer.exe is not started");
+            Check(ExplorerRules.MayStartShell(false, false, false), "no shell came back and our tray window is gone — explorer.exe is started");
+            // Сторож оболочки: панели задач Проводника нет 15 секунд подряд — перезапуск, следующий не раньше чем через минуту
+            var watch = new ShellWatch();
+            Check(!watch.Step(0, false) && !watch.Step(ShellWatch.MissingMs - 1, false) && watch.Step(ShellWatch.MissingMs, false), "no Explorer taskbar for 15 s in a row — restart");
+            Check(!watch.Step(ShellWatch.MissingMs + 1000, false) && !watch.Step(ShellWatch.MissingMs + ShellWatch.CooldownMs - 1, false) && watch.Step(ShellWatch.MissingMs + ShellWatch.CooldownMs, false),
+                "after a restart attempt the next one waits a minute");
+            var watch2 = new ShellWatch();
+            Check(!watch2.Step(0, false) && !watch2.Step(10000, true) && !watch2.Step(11000, false) && !watch2.Step(25000, false) && watch2.Step(26000, false), "the taskbar came back for a moment — the 15 s start over");
+            Check(!watch2.Step(200000, true) && !watch2.Step(300000, true), "the taskbar is there — nothing to do");
+            var watch3 = new ShellWatch();
+            watch3.Restarted(0);
+            Check(!watch3.Step(1000, false) && !watch3.Step(20000, false) && watch3.Step(ShellWatch.CooldownMs + 1000, false), "a restart by the button or for the compact taskbar also starts the minute of quiet (Explorer is coming back)");
+            Check(!TaskbarSwap.Live, "a self-test never writes the compact taskbar or restarts Explorer");
             Check(AppBarRules.BottomPx(wide, 1300, 72) == 1300 && AppBarRules.BottomPx(wide, 1368, 0) == 1368, "another bar between the dock and the taskbar's place, or nothing held: the dock stays where it was");
             Check(AppBarRules.Height(77, 1) == 77 && AppBarRules.Height(77, 1.25) == 97 && AppBarRules.Height(77, 1.5) == 116 && AppBarRules.Height(77, 2) == 154, "the band is the dock at rest times the screen scale, rounded up: 77 → 77, 97, 116, 154");
             Check(AppBarRules.Height(76.8, 1.25) == 96 && AppBarRules.Height(0, 1) == 0 && AppBarRules.Height(77, 0) == 77 && AppBarRules.Height(77, double.NaN) == 77, "a whole number of pixels is not rounded up once more; no scale is 100 %");

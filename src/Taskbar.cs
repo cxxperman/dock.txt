@@ -203,13 +203,27 @@ namespace DevTxt.DockApp
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
 
-        // Перезапуск Проводника — бережно: как «Выход из Проводника» в меню панели задач (Ctrl+Shift+правая кнопка),
-        // без принудительного завершения. Работает в фоне. Не закрылся за 10 секунд — не трогаем, false.
-        // Пока стоит хоть одно окно «Shell_TrayWnd» самого дока (TrayHost.OwnWindow), не делается ничего
-        // (ExplorerRules): ни просьбы закрыться, ни нового explorer.exe. Окно трея на это время не возвращается (Hold).
-        public static void RestartExplorer(Action<bool> done)
+        // Настоящий док на экране пользователя (не --demo, --headless, --shot, --record и не проверка): только тогда
+        // пишется компактная панель и перезапускается Проводник. Ставит Program.
+        public static bool Live;
+
+        static System.Diagnostics.Process[] Explorers()
         {
-            if (!ExplorerRules.MayAskExit(TrayHost.OwnWindow())) { if (done != null) done(false); return; }
+            int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            return Array.FindAll(System.Diagnostics.Process.GetProcessesByName("explorer"), delegate(System.Diagnostics.Process p) { try { return p.SessionId == session; } catch { return false; } });
+        }
+
+        // Перезапуск Проводника — надёжно, как «taskkill /f /im explorer.exe && start explorer.exe»: бережный выход
+        // (WM_USER + 436) оставлял у людей живой Проводник без панели задач. Проводник с настоящей «Shell_TrayWnd»
+        // завершается силой; её нет (панель пропала) — завершаются все explorer.exe этого сеанса. Потом до 3 секунд ждём,
+        // не поднимет ли Windows оболочку сама (своя панель задач или хоть новый explorer.exe); нет — запускаем explorer.exe.
+        // Работает в фоне; log — что произошло (из фонового потока). Пока стоит хоть одно окно «Shell_TrayWnd» самого дока
+        // (TrayHost.OwnWindow), не делается ничего (ExplorerRules). Окно трея на это время не возвращается (Hold).
+        public static void RestartExplorer(Action<bool> done, Action<string> log)
+        {
+            Action<string> say = delegate(string text) { if (log != null) try { log(text); } catch { } };
+            if (!Live) { say("Проводник не перезапускается: это не настоящий док"); if (done != null) done(false); return; }
+            if (!ExplorerRules.MayAskExit(TrayHost.OwnWindow())) { say("окно трея дока ещё стоит — Проводник не перезапускается"); if (done != null) done(false); return; }
             TrayHost.Hold(true);
             new Thread(delegate()
             {
@@ -219,26 +233,35 @@ namespace DevTxt.DockApp
                     IntPtr bar = Bar();
                     uint pid = 0;
                     if (bar != IntPtr.Zero) GetWindowThreadProcessId(bar, out pid);
-                    if (pid != 0 && ExplorerRules.MayAskExit(TrayHost.OwnWindow()))
+                    var victims = new System.Collections.Generic.List<System.Diagnostics.Process>();
+                    if (pid != 0) victims.Add(System.Diagnostics.Process.GetProcessById((int)pid));
+                    else victims.AddRange(Explorers());
+                    // Какие explorer.exe были до нас: новым считается только тот, которого здесь нет (его подняла Windows)
+                    var old = new System.Collections.Generic.HashSet<int>();
+                    foreach (var p in Explorers()) old.Add(p.Id);
+                    Func<bool> fresh = delegate { foreach (var p in Explorers()) if (!old.Contains(p.Id)) return true; return false; };
+                    foreach (var p in victims)
                     {
-                        var p = System.Diagnostics.Process.GetProcessById((int)pid);
-                        PostMessage(bar, 0x5B4, IntPtr.Zero, IntPtr.Zero);   // WM_USER + 436: Проводник закрывается сам
-                        ok = p.WaitForExit(10000);
-                        // Проводник мог убрать панель и рабочий стол, но не закрыться целиком (держит какое-то окно):
-                        // тогда оболочки нет, и новый explorer.exe станет ею. Сначала ещё немного ждём: Windows могла
-                        // поднять оболочку сама. Пока оболочка есть хоть в каком-то виде или стоит наше окно трея —
-                        // не запускаем ничего: новый explorer.exe лишь открыл бы папку или завис бы на нашем окне.
-                        bool start = false;
-                        for (int n = 0; n < 6; n++)
-                        {
-                            start = ExplorerRules.MayStartShell(TrayHost.OwnWindow(), Bar() != IntPtr.Zero, GetShellWindow() != IntPtr.Zero, FindWindow("Progman", null) != IntPtr.Zero);
-                            if (!start) break;
-                            Thread.Sleep(500);
-                        }
-                        if (start) System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
+                        try { p.Kill(); p.WaitForExit(5000); say("Проводник (" + p.Id + ") завершён" + (pid != 0 ? "" : " — у него не было панели задач")); }
+                        catch (Exception e) { say("Проводник (" + p.Id + ") не завершился: " + e.Message); }
                     }
+                    // Windows обычно поднимает оболочку сама. Ждём до 3 секунд: новый explorer.exe поверх живой оболочки
+                    // лишь открыл бы папку. Проводника не было вовсе — ждать некого, запускаем сразу.
+                    bool start = ExplorerRules.MayStartShell(TrayHost.OwnWindow(), Bar() != IntPtr.Zero, fresh());
+                    for (int n = 0; n < 6 && start && victims.Count > 0; n++)
+                    {
+                        Thread.Sleep(500);
+                        start = ExplorerRules.MayStartShell(TrayHost.OwnWindow(), Bar() != IntPtr.Zero, fresh());
+                    }
+                    if (start)
+                    {
+                        System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
+                        say(victims.Count == 0 ? "Проводника не было — explorer.exe запущен" : "Windows не подняла оболочку за 3 секунды — explorer.exe запущен");
+                    }
+                    else say(TrayHost.OwnWindow() ? "окно трея дока стоит на дороге — explorer.exe не запущен" : "оболочку Windows подняла сама");
+                    ok = true;
                 }
-                catch { ok = false; }
+                catch (Exception e) { say("перезапуск Проводника не удался: " + e.Message); ok = false; }
                 TrayHost.Hold(false);
                 if (done != null) done(ok);
             }) { IsBackground = true, Name = "dock explorer" }.Start();

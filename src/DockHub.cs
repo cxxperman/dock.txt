@@ -1,6 +1,6 @@
 // dock.txt. DockHub.cs — связь с core.txt, лаунчером dev.txt. Он держит на этом компьютере хаб (127.0.0.1:42080).
 // Док отдаёт туда свои настройки (они появляются на общей странице в core.txt), список приложений и виджетов,
-// принимает оттуда изменения настроек и общий вид: «Меньше движения» для всех приложений разом.
+// принимает оттуда изменения настроек, кнопку «Перезапустить Проводник» (settings.run) и общий вид: «Меньше движения» для всех приложений разом.
 // От kapsula.txt через хаб приходят музыка, погода, календарь и счётчики непрочитанного; ей же уходят кнопки музыки.
 // От metla.txt — что лежит в корзине (metla.bin); ей — пункты меню бака (bin.open, show с page bin, scan, startup).
 // Верхней полосе (TopBar.cs): от kapsula.txt — где остров (kapsula.island), от наших приложений — свои пункты меню
@@ -43,7 +43,7 @@ namespace DevTxt.DockApp
             var topics = new List<string> { "hub.theme", "kapsula.media", "kapsula.weather", "kapsula.calendar", "kapsula.unread", "metla.bin" };
             topics.AddRange(TopBarRules.Topics());
             link.Topics = topics.ToArray();
-            link.Commands = TestHook ? new string[] { "settings.set", "test.act", "test.state", "test.shell", "test.quit" } : new string[] { "settings.set" };
+            link.Commands = TestHook ? new string[] { "settings.set", "settings.run", "test.act", "test.state", "test.shell", "test.quit" } : new string[] { "settings.set", "settings.run" };
             link.OnCommand = Command;
             link.OnState = delegate(string topic, object data, string from)
             {
@@ -91,7 +91,8 @@ namespace DevTxt.DockApp
         // При компактной панели Windows и с верхней полосой дока не видно — «Автоскрытие» в трее недоступно.
         public void PublishFamily()
         {
-            family.SetTray(FamilyRules.Tray(store.AutoHide, store.LiveBar != "modern" && !store.TopBar, delegate { OnWindow(window.ToggleAutoHide); }, ShowCore));
+            family.SetTray(FamilyRules.Tray(store.AutoHide, store.LiveBar != "modern" && !store.TopBar, delegate { OnWindow(window.ToggleAutoHide); }, ShowCore,
+                delegate { OnWindow(delegate { window.RestartExplorer("из трея core.txt"); }); }));
             family.SetKeys(FamilyRules.Keys(store.ReplaceTaskbar, store.WinKey));
         }
 
@@ -199,6 +200,15 @@ namespace DevTxt.DockApp
                             return;
                         }
                         if (!window.WidgetAction(widget as string, action as string)) throw new Exception("такого виджета или действия сейчас нет");
+                        return;
+                    }
+                    if (name == "settings.run")
+                    {
+                        // Кнопка на странице дока в core.txt. «Перезапустить Проводник» — всегда, без условий.
+                        object run;
+                        args.TryGetValue("key", out run);
+                        if (run as string != Store.RestartKey) throw new Exception("такой кнопки нет");
+                        if (!window.RestartExplorer("кнопкой в core.txt")) throw new Exception("Проводник сейчас перезапустить нельзя");
                         return;
                     }
                     try

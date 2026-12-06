@@ -346,7 +346,7 @@ namespace DevTxt.DockApp
                 ApplyAutoHide();
                 SyncTaskbar();
                 // Раз в секунду: панель задач спрятана и с автоскрытием; не освободилось ли её место (или не занято ли снова)
-                taskbarTimer.Tick += delegate { TrayHost.Keep(); TaskbarSwap.Keep(store.Dir); ReserveCheck(); KeepShown(); KeepStrip(); };
+                taskbarTimer.Tick += delegate { TrayHost.Keep(); TaskbarSwap.Keep(store.Dir); ReserveCheck(); KeepShown(); KeepStrip(); WatchShell(); };
                 autoHideCheck.Tick += delegate { AutoHideTick(); };
                 taskbarTimer.Start();
                 hookTimer.Tick += delegate { WinKey.Refresh(); };
@@ -407,12 +407,35 @@ namespace DevTxt.DockApp
         bool BarMode { get { return TopBarRules.Wanted(!demo && !headless && !ended, store.BarView); } }
 
         bool trayFailed;   // окно трея не создалось в этом запуске — второй раз не пробуем
-        string compactBefore;   // по какому режиму в прошлый раз вели компактную панель (CompactRules.Target); null — ещё ни разу
+        readonly ShellWatch shellWatch = new ShellWatch();   // вид «compact»: пропала панель задач Проводника — перезапустить его
 
+        static readonly object logGate = new object();
         void Log(string text)
         {
-            if (store.Dir == null) return;
-            try { System.IO.File.AppendAllText(System.IO.Path.Combine(store.Dir, "dock.log"), DateTime.Now.ToString("s") + " " + text + "\r\n"); } catch { }
+            string dir = store.Dir;   // зовётся и из фонового потока перезапуска Проводника
+            if (dir == null) return;
+            try { lock (logGate) System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "dock.log"), DateTime.Now.ToString("s") + " " + text + "\r\n"); } catch { }
+        }
+
+        // Перезапустить Проводник надёжно (TaskbarSwap.RestartExplorer): кнопкой в core.txt, из меню, ради компактной
+        // панели или сторожем оболочки. Окно трея дока перед этим уходит и должно уйти на самом деле (в виде «compact»
+        // его и нет). why — для журнала. false — ничего не сделано.
+        internal bool RestartExplorer(string why)
+        {
+            if (demo || headless || ended || !TaskbarSwap.Live) return false;
+            if (why != null) Log("перезапуск Проводника: " + why);
+            shellWatch.Restarted(clock.ElapsedMilliseconds);
+            if (!TrayHost.Suspend()) { Log("окно трея дока не ушло — Проводник не перезапускается"); return false; }
+            TaskbarSwap.RestartExplorer(null, Log);
+            return true;
+        }
+
+        // Раз в секунду, вид «compact»: панели задач Проводника нет 15 секунд подряд — перезапуск (ShellWatch)
+        void WatchShell()
+        {
+            if (demo || headless || ended || !TaskbarSwap.Live || !store.Compact) return;
+            if (shellWatch.Step(clock.ElapsedMilliseconds, TrayHost.ExplorerTray() != IntPtr.Zero))
+                RestartExplorer("панели задач Проводника нет " + ShellWatch.MissingMs / 1000 + " секунд");
         }
 
         // Что показать на полосе: звук, батарея, остров, разделы меню из хаба (программу впереди она смотрит сама)
@@ -617,23 +640,15 @@ namespace DevTxt.DockApp
             // Панель Windows спряталась — её место освободилось: полоса дока опускается к самому краю
             if (store.ReplaceTaskbar) { AppBar.Dirty(); Rebuild(); KickAutoHide(); }
             WinKey.Sync(store.ReplaceTaskbar && store.WinKey, store.ReplaceTaskbar, Dispatcher, WinPressed, WinDigitPressed);
-            // Компактная панель Windows: включаем, только когда её выбрали; при «dock» выключаем (спрятанная, она всё равно
-            // держит внизу место и не принимает автоскрытие); при «both» — как было до нас (CompactRules.Want)
-            // С верхней полосой компактная панель не нужна вовсе (панель задач спрятана целиком) — её не трогаем
-            // (CompactRules.Target). Проводник перезапускается, только если человек сам сменил стиль панели в этом
-            // запуске (CompactRules.Restart); при запуске дока новое значение лишь записывается.
-            // Ни в одном из трёх видов компактная панель Windows не нужна (панель задач спрятана целиком) — её не трогаем:
-            // ни реестра, ни перезапуска Проводника
-            string compact = CompactRules.Target(true, store.Bar);
+            // Вид «compact»: компактная панель Windows включается (TabletPostureTaskbar = 1, CompactRules.Target). Пришлось
+            // поменять значение — Проводник перезапускается сразу, и при запуске дока тоже (CompactRules.Restart): своего
+            // «Shell_TrayWnd» в этом виде нет, новому Проводнику ждать некого. В остальных видах (на доработке) её не трогаем.
+            string compact = TaskbarSwap.Live ? CompactRules.Target(store.View) : null;
             bool changed = compact != null && TaskbarSwap.CompactFor(store.Dir, compact);
-            bool restart = CompactRules.Restart(compactBefore, compact, changed);
-            compactBefore = compact;
-            // Перед перезапуском окно трея уходит и должно уйти на самом деле: новый Проводник, найдя чужой
-            // «Shell_TrayWnd», ждал бы его ухода (TrayHost). Не ушло — Проводник не трогаем: панель сменится при следующем входе.
-            if (restart)
+            if (CompactRules.Restart(compact, changed))
             {
-                if (TrayHost.Suspend()) TaskbarSwap.RestartExplorer(null);   // Проводник не закрылся сам — не трогаем
-                else Log("окно трея не ушло — Проводник не перезапускается, компактная панель сменится при следующем входе");
+                Log("компактная панель Windows включена в реестре — Проводник перезапускается");
+                RestartExplorer(null);
             }
             // Выбрана панель Windows — дока не видно (он остаётся запущенным: настройки, счётчики, меню приложений)
             SyncAway();
@@ -2764,14 +2779,15 @@ namespace DevTxt.DockApp
             }
             bool online = hub != null && hub.Online;
             menu.Brand(DockSprite, "dock");
-            // Вид: верхняя полоса, «Панель» или док — меняется сразу, Проводник не перезапускается
+            // Вид: пока открыта только компактная панель Windows; остальные — на доработке, их пункты неактивны
             menu.Caption("Вид");
             foreach (string v in Store.Views)
             {
                 string view = v;
-                menu.Item(ViewLabel(view), store.View == view, delegate { if (store.View == view) return; store.View = view; store.Save(); SettingsChanged(); });
+                menu.Item(ViewLabel(view), store.View == view, Store.IsOpen(view) ? new Action(delegate { if (store.View == view) return; store.View = view; store.Save(); SettingsChanged(); }) : null);
             }
             menu.Line();
+            menu.Item("Перезапустить Проводник", false, delegate { if (!demo) RestartExplorer("из меню дока"); });
             if (store.View == "dock") menu.Item("Автоскрытие", store.AutoHide, delegate { ToggleAutoHide(); });
             if (store.View == "dock") menu.Item("Увеличение под курсором", store.Magnify, delegate { store.Magnify = !store.Magnify; store.Save(); SettingsChanged(); });
             if (store.View == "topbar") menu.Item("Автоскрытие полосы", store.TopBarAutoHide, delegate { store.TopBarAutoHide = !store.TopBarAutoHide; store.Save(); SettingsChanged(); });
@@ -2788,7 +2804,7 @@ namespace DevTxt.DockApp
             return menu;
         }
 
-        internal static string ViewLabel(string view) { return view == "topbar" ? "Верхняя полоса" : view == "dock" ? "Док" : "Панель"; }
+        internal static string ViewLabel(string view) { return Store.ViewLabel(view); }
 
         void OpenMenu(Slot slot)
         {
