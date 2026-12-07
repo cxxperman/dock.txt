@@ -92,7 +92,8 @@ namespace DevTxt.DockApp
         public void PublishFamily()
         {
             family.SetTray(FamilyRules.Tray(store.AutoHide, store.LiveBar != "modern" && !store.TopBar, delegate { OnWindow(window.ToggleAutoHide); }, ShowCore,
-                delegate { OnWindow(delegate { window.RestartExplorer("из трея core.txt"); }); }));
+                delegate { OnWindow(delegate { window.RestartExplorer("из трея core.txt"); }); },
+                delegate { OnWindow(delegate { window.RestoreWindows("из трея core.txt"); }); }));
             family.SetKeys(FamilyRules.Keys(store.ReplaceTaskbar, store.WinKey));
         }
 
@@ -205,8 +206,14 @@ namespace DevTxt.DockApp
                     if (name == "settings.run")
                     {
                         // Кнопка на странице дока в core.txt. «Перезапустить Проводник» — всегда, без условий.
+                        // «Вернуть панель задач Windows» — док возвращает всё как было и выходит (чуть позже, после ответа).
                         object run;
                         args.TryGetValue("key", out run);
+                        if (run as string == Store.RestoreKey)
+                        {
+                            if (!window.RestoreWindows("кнопкой в core.txt")) throw new Exception("Сейчас вернуть панель задач нельзя");
+                            return;
+                        }
                         if (run as string != Store.RestartKey) throw new Exception("такой кнопки нет");
                         if (!window.RestartExplorer("кнопкой в core.txt")) throw new Exception("Проводник сейчас перезапустить нельзя");
                         return;

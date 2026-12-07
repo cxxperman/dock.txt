@@ -24,6 +24,7 @@
 //                       --light — светлая тема; --at N — без --open кадр разворачивания через N мс, с --open — открытое через N мс
 //   --dockview          вместе с --shot: вид «Док» (выдуманный); --magnify — с увеличением под курсором (--hover N),
 //                       --open preview|menu — над значком окна Браузера или его меню
+//   --rework            вместе с --shot: нарисовать окошко «dock.txt закрыт на доработку» (вопрос при запуске)
 //   --record папка      записать короткую сцену (3–6 с) в кадры PNG 0001.png, 0002.png… (25 в секунду) для GIF и выйти;
 //                       всегда с выдуманными данными (как --demo), на экран ничего не выходит: окно записи — за краем экрана,
 //                       без фокуса. Прежние кадры вида 0001.png в папке удаляются. --scene hero|bin|menu|topbar|attention
@@ -91,6 +92,7 @@ namespace DevTxt.DockApp
             // Выключение, перезагрузка, сон и блокировка из меню приложений работают только в настоящем доке
             Session.Armed = !demo && !headless && !probe && shot == null;
             if (record != null) return Recorder.Run(app, record, Arg(args, "--scene"));
+            if (shot != null && Array.IndexOf(args, "--rework") >= 0) { ReworkView.Shot(shot); return 0; }
             // Верхняя полоса — всегда с выдуманными данными: окна, хаб и Windows не трогаются
             if (shot != null && Array.IndexOf(args, "--topbar") >= 0)
             {
@@ -464,8 +466,8 @@ namespace DevTxt.DockApp
             Check(list != null && list.Length == 4, "the first group has four settings");
             var tgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[1] : null;
             var tlist = tgroup != null ? tgroup["items"] as object[] : null;
-            Check(tgroup != null && (string)tgroup["title"] == "Вид и панель задач" && tlist != null && tlist.Length == 2, "the second group is «Вид и панель задач»: the view and the Explorer restart button");
-            var top = tlist != null && tlist.Length == 2 ? (Dictionary<string, object>)tlist[0] : null;
+            Check(tgroup != null && (string)tgroup["title"] == "Вид и панель задач" && tlist != null && tlist.Length == 3, "the second group is «Вид и панель задач»: the view, the Explorer restart button and «Вернуть панель задач Windows»");
+            var top = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[0] : null;
             string viewOptions = "";
             if (top != null && top["options"] is object[]) foreach (Dictionary<string, object> o in (object[])top["options"]) viewOptions += o["value"] + "=" + o["label"] + "|";
             Check(top != null && (string)top["key"] == "view" && (string)top["type"] == "choice" && (string)top["label"] == "Вид" && (string)top["value"] == "compact" && !top.ContainsKey("section")
@@ -477,12 +479,25 @@ namespace DevTxt.DockApp
             foreach (object g in groups) foreach (Dictionary<string, object> it in (object[])((Dictionary<string, object>)g)["items"])
                 if (Array.IndexOf(new[] { "autoHide", "magnify", "winKey", "topBarAutoHide" }, (string)it["key"]) >= 0) hiddenKeys += it["key"] + " ";
             Check(hiddenKeys == "", "settings only the views on rework need (auto-hide, magnification, the Windows key, top bar auto-hide) are not on the page, got " + hiddenKeys);
-            var restartBtn = tlist != null && tlist.Length == 2 ? (Dictionary<string, object>)tlist[1] : null;
+            var restartBtn = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[1] : null;
             Check(restartBtn != null && (string)restartBtn["key"] == Store.RestartKey && Store.RestartKey == "restartExplorer" && (string)restartBtn["type"] == "action" && (string)restartBtn["label"] == "Перезапустить Проводник"
                 && (string)restartBtn["button"] == "Перезапустить" && ((string)restartBtn["hint"]).Length > 0 && !restartBtn.ContainsKey("value"), "…and «Перезапустить Проводник», an action button (settings.run restartExplorer)");
             bool buttonRefused = false;
             try { s.Apply(Store.RestartKey, true); } catch { buttonRefused = true; }
             Check(buttonRefused, "the restart button is not a setting: settings.set refuses it");
+            var restoreBtn = tlist != null && tlist.Length == 3 ? (Dictionary<string, object>)tlist[2] : null;
+            Check(restoreBtn != null && (string)restoreBtn["key"] == Store.RestoreKey && Store.RestoreKey == "restoreWindows" && (string)restoreBtn["type"] == "action" && (string)restoreBtn["label"] == "Вернуть панель задач Windows"
+                && (string)restoreBtn["button"] == "Вернуть" && (string)restoreBtn["hint"] == "Обычная панель задач Windows, как по умолчанию. Док выключится и не будет запускаться с Windows" && !restoreBtn.ContainsKey("value"),
+                "…and «Вернуть панель задач Windows», an action button (settings.run restoreWindows)");
+            bool restoreRefused = false;
+            try { s.Apply(Store.RestoreKey, true); } catch { restoreRefused = true; }
+            Check(restoreRefused, "the restore button is not a setting: settings.set refuses it");
+            // Док закрыт на доработку: вопрос при запуске — только у настоящего дока и пока на него не ответили
+            Check(ReworkRules.Ask(true, false) && !ReworkRules.Ask(true, true) && !ReworkRules.Ask(false, false) && !ReworkRules.Ask(false, true), "the rework question is asked once, only by the real dock (never in --demo, --shot, --headless, --selftest)");
+            Check(ReworkRules.Marker == "rework-asked.txt", "the answer is a marker file next to the settings, not the registry");
+            Check(ReworkRules.Restart(true, true) && ReworkRules.Restart(false, false) && ReworkRules.Restart(true, false) && !ReworkRules.Restart(false, true),
+                "restore restarts Explorer only when TabletPostureTaskbar really changed or the Explorer taskbar is missing");
+            Check(ReworkRules.RestartWaitMs >= 8000, "the dock waits for the Explorer restart (up to 5 s kill + 3 s for the shell) before it exits");
             var wgroup = groups != null && groups.Length == 3 ? (Dictionary<string, object>)groups[2] : null;
             var wlist = wgroup != null ? wgroup["items"] as object[] : null;
             Check(wgroup != null && (string)wgroup["title"] == "Виджеты" && wlist != null && wlist.Length == 7, "the third group is «Виджеты» with six widgets and the unread counters");
@@ -1244,14 +1259,15 @@ namespace DevTxt.DockApp
             Check(wjson == "{\"shown\":[\"volume\",\"clock\"],\"badges\":[{\"name\":\"Steam\",\"count\":12,\"text\":\"9+\"}]}", "dock.widgets lists shown widgets and badges, got " + wjson);
 
             // ── Семья: пункты в трее core.txt, горячие клавиши, «Не беспокоить» ──
-            int toggled = 0, opened = 0, restarted = 0;
-            List<TrayItem> tray = FamilyRules.Tray(false, true, delegate { toggled++; }, delegate { opened++; }, delegate { restarted++; });
+            int toggled = 0, opened = 0, restarted = 0, restored = 0;
+            List<TrayItem> tray = FamilyRules.Tray(false, true, delegate { toggled++; }, delegate { opened++; }, delegate { restarted++; }, delegate { restored++; });
             string trayJson = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(tray.ConvertAll<object>(delegate(TrayItem t) { return t.ToData(); }));
-            Check(trayJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":false},{\"key\":\"settings\",\"label\":\"Настройки\"},{\"key\":\"restartExplorer\",\"label\":\"Перезапустить Проводник\"}]", "dock.tray: «Автоскрытие» with a check mark, «Настройки» and «Перезапустить Проводник», got " + trayJson);
+            Check(trayJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":false},{\"key\":\"settings\",\"label\":\"Настройки\"},{\"key\":\"restartExplorer\",\"label\":\"Перезапустить Проводник\"},{\"key\":\"restoreWindows\",\"label\":\"Вернуть панель задач Windows\"}]", "dock.tray: «Автоскрытие» with a check mark, «Настройки», «Перезапустить Проводник» and «Вернуть панель задач Windows», got " + trayJson);
             Check(tray.Count <= Family.MaxTray && !tray.Exists(delegate(TrayItem t) { return t.Key == "show"; }), "no more than four items and no «Открыть»: the dock has no window of its own");
             bool shared = false;
             foreach (TrayItem t in tray)
             {
+                if (t.Key == FamilyRules.TrayRestore) continue;   // «Вернуть панель задач Windows» — про саму панель, не про автозапуск
                 string l = t.Label.ToLowerInvariant();
                 if (l.Contains("windows") || l.Contains("обновл") || l.Contains("беспокоить") || l.Contains("core.txt") || l.Contains("выход") || l.Contains("dock")) shared = true;
             }
@@ -1259,11 +1275,12 @@ namespace DevTxt.DockApp
             tray[0].Run();
             tray[1].Run();
             tray[2].Run();
-            Check(toggled == 1 && opened == 1 && restarted == 1, "tray.run autoHide toggles auto-hide, tray.run settings opens core.txt, tray.run restartExplorer restarts Explorer");
-            Check(FamilyRules.Tray(true, true, null, null, null)[0].Check == true && FamilyRules.Tray(false, true, null, null, null)[0].Check == false && FamilyRules.Tray(true, true, null, null, null)[1].Check == null, "the check mark follows the auto-hide setting; «Настройки» is a plain action");
-            List<TrayItem> compact = FamilyRules.Tray(true, false, null, null, null);
+            tray[3].Run();
+            Check(toggled == 1 && opened == 1 && restarted == 1 && restored == 1, "tray.run autoHide toggles auto-hide, tray.run settings opens core.txt, tray.run restartExplorer restarts Explorer, tray.run restoreWindows gives the Windows taskbar back");
+            Check(FamilyRules.Tray(true, true, null, null, null, null)[0].Check == true && FamilyRules.Tray(false, true, null, null, null, null)[0].Check == false && FamilyRules.Tray(true, true, null, null, null, null)[1].Check == null, "the check mark follows the auto-hide setting; «Настройки» is a plain action");
+            List<TrayItem> compact = FamilyRules.Tray(true, false, null, null, null, null);
             string compactJson = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(compact.ConvertAll<object>(delegate(TrayItem t) { return t.ToData(); }));
-            Check(!compact[0].Enabled && compact[1].Enabled && tray[0].Enabled && compactJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":true,\"enabled\":false},{\"key\":\"settings\",\"label\":\"Настройки\"},{\"key\":\"restartExplorer\",\"label\":\"Перезапустить Проводник\"}]",
+            Check(!compact[0].Enabled && compact[1].Enabled && tray[0].Enabled && compactJson == "[{\"key\":\"autoHide\",\"label\":\"Автоскрытие\",\"check\":true,\"enabled\":false},{\"key\":\"settings\",\"label\":\"Настройки\"},{\"key\":\"restartExplorer\",\"label\":\"Перезапустить Проводник\"},{\"key\":\"restoreWindows\",\"label\":\"Вернуть панель задач Windows\"}]",
                 "with the compact Windows bar the dock is not on screen: «Автоскрытие» is shown but greyed out, «Настройки» still work, got " + compactJson);
             Check(FamilyRules.CorePage == "app:dock", "«Настройки» open the dock's own page in core.txt");
             List<KeyInfo> keys = FamilyRules.Keys(true, true);

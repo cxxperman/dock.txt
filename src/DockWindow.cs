@@ -359,7 +359,87 @@ namespace DevTxt.DockApp
                 SyncTopBar();
                 if (topBar != null) Rebuild();
                 if (store.FullSwap) SyncTaskbar();   // полоса с треем: панель задач Windows прячется целиком
+                // Док закрыт на доработку: один раз предлагаем вернуть панель задач Windows как по умолчанию
+                if (ReworkRules.Ask(TaskbarSwap.Live && !headless, ReworkAnswered())) Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(AskRework));
             }
+        }
+
+        // ───────── Док закрыт на доработку ─────────
+        bool restoring;   // возвращаем панель задач Windows и выходим: SyncTaskbar и сторож оболочки больше ничего не делают
+        ReworkWindow reworkAsk;
+
+        string ReworkMarker { get { return store.Dir == null ? null : System.IO.Path.Combine(store.Dir, ReworkRules.Marker); } }
+
+        bool ReworkAnswered()
+        {
+            string f = ReworkMarker;
+            try { return f == null || System.IO.File.Exists(f); } catch { return true; }
+        }
+
+        void RememberRework(string answer)
+        {
+            string f = ReworkMarker;
+            if (f == null) return;
+            try { System.IO.Directory.CreateDirectory(store.Dir); System.IO.File.WriteAllText(f, answer + " " + DateTime.Now.ToString("s") + "\r\n"); } catch { }
+        }
+
+        // Окошко с вопросом. «Оставить» и закрытие окна — ответ тоже: второй раз не спрашиваем.
+        void AskRework()
+        {
+            if (ended || restoring || reworkAsk != null || ReworkAnswered()) return;
+            var ask = new ReworkWindow();
+            reworkAsk = ask;
+            ask.Closed += delegate
+            {
+                if (reworkAsk == ask) reworkAsk = null;
+                if (restoring) return;   // панель уже возвращают (из трея или core.txt) — окно закрыли за ненадобностью
+                if (ask.Restore) RestoreWindows("вопросом при запуске");
+                else RememberRework("keep");
+            };
+            ask.Show();
+            ask.Activate();
+        }
+
+        // Вернуть панель задач Windows как по умолчанию и выйти: кнопкой в core.txt, из трея, из меню дока или вопросом
+        // при запуске. Само дело — чуть позже (Restore): core.txt успевает получить ответ, пока хаб ещё на связи.
+        // false — ничего не сделано (не настоящий док, уже выходит).
+        internal bool RestoreWindows(string why)
+        {
+            if (demo || headless || ended || restoring || !TaskbarSwap.Live) return false;
+            restoring = true;
+            if (reworkAsk != null) { ReworkWindow ask = reworkAsk; reworkAsk = null; try { ask.Close(); } catch { } }
+            var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            later.Tick += delegate { later.Stop(); Restore(why); };
+            later.Start();
+            return true;
+        }
+
+        // По порядку: ответ запомнен; в реестре TabletPostureTaskbar = 0 (compact.txt стёрт); автозапуск выключен;
+        // End отдаёт всё, что док держит (трей, своё место, кнопку Windows, спрятанную панель задач). Потом, если значение
+        // правда поменялось или панели задач Проводника нет, — надёжный перезапуск Проводника. Его поток фоновый и умер бы
+        // вместе с доком, поэтому док закрывается только когда перезапуск закончился (или через RestartWaitMs).
+        void Restore(string why)
+        {
+            Log("возврат панели задач Windows как по умолчанию: " + why);
+            RememberRework("restore");
+            bool changed = TaskbarSwap.CompactDefault(store.Dir);
+            Autostart.Set(false);
+            End();
+            if (appMenu != null) appMenu.Close();
+            try { Hide(); } catch { }
+            if (!ReworkRules.Restart(changed, TrayHost.ExplorerTray() != IntPtr.Zero))
+            {
+                Log("панель задач Windows и так обычная — Проводник не перезапускается");
+                Close();
+                return;
+            }
+            bool finished = false;
+            var wait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ReworkRules.RestartWaitMs) };
+            Action finish = delegate { if (finished) return; finished = true; wait.Stop(); Close(); };
+            wait.Tick += delegate { Log("перезапуск Проводника не закончился за " + ReworkRules.RestartWaitMs / 1000 + " секунд — док всё равно выходит"); finish(); };
+            wait.Start();
+            Log("перезапуск Проводника: панель задач Windows возвращается");
+            TaskbarSwap.RestartExplorer(delegate(bool ok) { Dispatcher.BeginInvoke(finish); }, Log);
         }
 
         // ───────── Верхняя полоса ─────────
@@ -433,7 +513,7 @@ namespace DevTxt.DockApp
         // Раз в секунду, вид «compact»: панели задач Проводника нет 15 секунд подряд — перезапуск (ShellWatch)
         void WatchShell()
         {
-            if (demo || headless || ended || !TaskbarSwap.Live || !store.Compact) return;
+            if (demo || headless || ended || restoring || !TaskbarSwap.Live || !store.Compact) return;
             if (shellWatch.Step(clock.ElapsedMilliseconds, TrayHost.ExplorerTray() != IntPtr.Zero))
                 RestartExplorer("панели задач Проводника нет " + ShellWatch.MissingMs / 1000 + " секунд");
         }
@@ -629,8 +709,8 @@ namespace DevTxt.DockApp
         void SyncTaskbar()
         {
             // После End — ничего: иначе TaskbarCreated, который рассылает уходящий трей, вернул бы компактную панель
-            // и перезапустил Проводник прямо при выходе
-            if (demo || headless || ended) return;
+            // и перезапустил Проводник прямо при выходе. Так же, пока панель задач возвращается как была (RestoreWindows).
+            if (demo || headless || ended || restoring) return;
             if (store.ReplaceTaskbar) TaskbarSwap.Take(store.Dir);
             else
             {
@@ -2788,6 +2868,7 @@ namespace DevTxt.DockApp
             }
             menu.Line();
             menu.Item("Перезапустить Проводник", false, delegate { if (!demo) RestartExplorer("из меню дока"); });
+            menu.Item("Вернуть панель задач Windows", false, delegate { if (!demo) RestoreWindows("из меню дока"); });
             if (store.View == "dock") menu.Item("Автоскрытие", store.AutoHide, delegate { ToggleAutoHide(); });
             if (store.View == "dock") menu.Item("Увеличение под курсором", store.Magnify, delegate { store.Magnify = !store.Magnify; store.Save(); SettingsChanged(); });
             if (store.View == "topbar") menu.Item("Автоскрытие полосы", store.TopBarAutoHide, delegate { store.TopBarAutoHide = !store.TopBarAutoHide; store.Save(); SettingsChanged(); });

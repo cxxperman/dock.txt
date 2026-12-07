@@ -291,7 +291,7 @@ namespace DevTxt.DockApp
     // с экрана из-за игры и когда счётчику можно выскочить. Здесь только правила; в хаб их отдаёт DockHub.
     static class FamilyRules
     {
-        public const string TrayAutoHide = "autoHide", TraySettings = "settings", TrayRestart = "restartExplorer", KeyApps = "winKey", KeyDigits = "winDigits";
+        public const string TrayAutoHide = "autoHide", TraySettings = "settings", TrayRestart = "restartExplorer", TrayRestore = "restoreWindows", KeyApps = "winKey", KeyDigits = "winDigits";
         // Страница дока в core.txt: команда show через хаб и ключ --page, если core.txt приходится запускать
         public const string CorePage = "app:dock";
         // Столько миллисекунд после смены окна впереди док при core.txt уходит и по своей проверке: core.txt мог ещё не сказать
@@ -301,14 +301,16 @@ namespace DevTxt.DockApp
         // «Не беспокоить» и выход — общие пункты core.txt. «Настройки» открывают страницу дока в core.txt.
         // onScreen — док стоит внизу экрана; при компактной панели Windows его не видно, и «Автоскрытие» недоступно.
         // «Перезапустить Проводник» — выход для тех, у кого пропала панель задач или рабочий стол (тот же перезапуск,
-        // что и кнопка на странице дока).
-        public static List<TrayItem> Tray(bool autoHide, bool onScreen, Action toggleAutoHide, Action settings, Action restartExplorer)
+        // что и кнопка на странице дока). «Вернуть панель задач Windows» — док закрыт на доработку: обычная панель
+        // Windows, док выключается и не запускается с Windows (та же кнопка на странице дока).
+        public static List<TrayItem> Tray(bool autoHide, bool onScreen, Action toggleAutoHide, Action settings, Action restartExplorer, Action restoreWindows)
         {
             return new List<TrayItem>
             {
                 new TrayItem(TrayAutoHide, "Автоскрытие", autoHide, onScreen, toggleAutoHide),
                 new TrayItem(TraySettings, "Настройки", null, settings),
-                new TrayItem(TrayRestart, "Перезапустить Проводник", null, restartExplorer)
+                new TrayItem(TrayRestart, "Перезапустить Проводник", null, restartExplorer),
+                new TrayItem(TrayRestore, "Вернуть панель задач Windows", null, restoreWindows)
             };
         }
 
@@ -669,6 +671,8 @@ namespace DevTxt.DockApp
 
         // Кнопка «Перезапустить Проводник» на странице дока в core.txt (settings.run)
         public const string RestartKey = "restartExplorer";
+        // Кнопка «Вернуть панель задач Windows» там же (settings.run): док закрыт на доработку
+        public const string RestoreKey = "restoreWindows";
 
         // Название вида — одно для страницы в core.txt и меню дока. Закрытые на доработку — с припиской.
         public static string ViewLabel(string view)
@@ -688,7 +692,10 @@ namespace DevTxt.DockApp
                         HubLink.Msg("value", "panel", "label", ViewLabel("panel")), HubLink.Msg("value", "dock", "label", ViewLabel("dock")) }),
                 // Кнопка: core.txt присылает settings.run с этим ключом (DockHub) — Проводник перезапускается всегда, без условий
                 HubLink.Msg("key", RestartKey, "type", "action", "label", "Перезапустить Проводник", "button", "Перезапустить",
-                    "hint", "Если пропала панель задач или рабочий стол — Проводник закроется и запустится заново. Открытые папки закроются, программы останутся")
+                    "hint", "Если пропала панель задач или рабочий стол — Проводник закроется и запустится заново. Открытые папки закроются, программы останутся"),
+                // Кнопка: settings.run с этим ключом — DockWindow.RestoreWindows
+                HubLink.Msg("key", RestoreKey, "type", "action", "label", "Вернуть панель задач Windows", "button", "Вернуть",
+                    "hint", "Обычная панель задач Windows, как по умолчанию. Док выключится и не будет запускаться с Windows")
             };
             // Автоскрытие и увеличение дока, кнопка Windows и автоскрытие верхней полосы нужны только видам на доработке —
             // пока их на странице нет (ключи по-прежнему принимаются: Apply)

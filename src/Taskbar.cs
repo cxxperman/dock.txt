@@ -200,6 +200,17 @@ namespace DevTxt.DockApp
             return true;
         }
 
+        // Вернуть панель задач Windows как по умолчанию (DockWindow.RestoreWindows): TabletPostureTaskbar = 0, запись
+        // compact.txt стирается. true — значение изменилось и Проводник нужно перезапустить.
+        public static bool CompactDefault(string dir)
+        {
+            string f = CompactMarker(dir);
+            try { if (f != null && File.Exists(f)) File.Delete(f); } catch { }
+            if (Compact == 0) return false;
+            try { WriteCompact(0); } catch { return false; }
+            return true;
+        }
+
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
 
