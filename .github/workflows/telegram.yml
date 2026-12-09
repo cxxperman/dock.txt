@@ -3,9 +3,15 @@ on:
   release:
     types: [published, edited]
   workflow_dispatch:
+    inputs:
+      force:
+        description: Заменить файл в посте, даже если выпуск тот же
+        type: boolean
+        default: false
 jobs:
   post:
     uses: cxxperman/kit.txt/.github/workflows/telegram.yml@main
     with:
       app: dock
+      force: ${{ inputs.force || false }}
     secrets: inherit
