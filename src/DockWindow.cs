@@ -4,6 +4,9 @@
 // Значки и виджеты живут, пока они есть в доке: когда что-то меняется (минута, громкость, песня, открыли или закрыли
 // окно), док не собирается заново — меняется только то, что изменилось, новое проявляется, ушедшее гаснет,
 // соседи плавно съезжаются. Окно прозрачное, во всю ширину экрана; прозрачные места щелчки пропускают.
+// В 0.8 сам док на экран не выходит: внизу — родная панель задач Windows, вид «Док» вернётся в одной из следующих
+// версий (его видно только в --demo и на снимках). DockWindow держит хаб, значки, виджеты, верхнюю полосу (TopBar.cs),
+// вопрос про компактную панель и сторож панели задач (Consent.cs), перезапуск Проводника (ShellRestart в Taskbar.cs).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -79,7 +82,7 @@ namespace DevTxt.DockApp
         // Стекло: системный акрил в подложке и полупрозрачный тёмный фон самой полосы поверх него — белые подписи
         // читаются и на белых обоях, а сквозь полосу видно, что позади
         const double PanelTint = 0.45;
-        const int WM_SETTINGCHANGE = 0x1A, WM_DISPLAYCHANGE = 0x7E, WM_DPICHANGED = 0x2E0, WM_WINDOWPOSCHANGED = 0x47, SPI_SETWORKAREA = 0x2F;
+        const int WM_SETTINGCHANGE = 0x1A, WM_DISPLAYCHANGE = 0x7E, WM_DPICHANGED = 0x2E0, WM_WINDOWPOSCHANGED = 0x47;
         static readonly Brush solidFill = Ui.Solid(Tokens.Dark.Bg), glassFill = Ui.Solid(Ui.Alpha(Tokens.Dark.Bg, PanelTint));
         // Точка «просит внимания» — оранжевая, как кнопка такого окна на панели задач Windows
         static readonly Brush askingDot = Ui.Solid(Tokens.Palette.Orange);
@@ -146,10 +149,11 @@ namespace DevTxt.DockApp
         string binKey = "";
 
         // Верхняя полоса (TopBar.cs): её окно (null — выключена или док не настоящий), ширина острова kapsula.txt
-        // (kapsula.island) и разделы меню, которые прислали наши приложения (<app>.menu)
+        // (kapsula.island)
         TopBarWindow topBar;
-        double island = double.NaN;   // NaN — kapsula.txt не сообщала: полоса ищет окно острова сама
-        readonly Dictionary<string, MenuSection> menus = new Dictionary<string, MenuSection>();
+        double island = double.NaN;   // NaN — kapsula.txt не сообщала: вырез обычной ширины
+        long islandHwnd;              // окно острова из kapsula.island (0 — неизвестно): полоса встаёт прямо под него
+        bool islandExpanded;
 
         // Увеличение: одна пружина от 0 (покой) до 1 (курсор над доком). Сами значки идут за курсором без задержки.
         double amount, velocity, cursorU, lastU = double.NaN, lastAmount = double.NaN;
@@ -281,18 +285,19 @@ namespace DevTxt.DockApp
                     if (m == AppBar.Callback && m != 0)
                     {
                         int code = w.ToInt32();
-                        if (code == AppBar.ABN_POSCHANGED) { AppBar.Dirty(); Dispatcher.BeginInvoke(new Action(delegate { Rebuild(); KickAutoHide(); })); }
+                        if (code == AppBar.ABN_POSCHANGED) { AppBar.Dirty(); Dispatcher.BeginInvoke(new Action(Rebuild)); }
                         else if (code == AppBar.ABN_FULLSCREENAPP) Dispatcher.BeginInvoke(new Action(SyncGame));
                         return IntPtr.Zero;
                     }
-                    // Проводник перезапустился и снова показал свою панель задач — прячем её заново; полосу дока он забыл
-                    if (m == TaskbarSwap.TaskbarCreated && msg != 0) { AppBar.Lost(); Dispatcher.BeginInvoke(new Action(delegate { SyncTaskbar(); Rebuild(); KickAutoHide(); })); }
+                    // Проводник запустился или перезапустился: полосу дока он забыл. Реестр здесь не трогается — только
+                    // уборка за 0.7.x (Legacy.cs), если она ещё ждала Проводника.
+                    if (m == TaskbarMode.TaskbarCreated && msg != 0) { AppBar.Lost(); Dispatcher.BeginInvoke(new Action(delegate { TaskbarBack("после перезапуска Проводника"); Rebuild(); })); }
                     // Переключили «Эффекты прозрачности» (и другие общие настройки) — смотрим, нужно ли размытие;
-                    // рабочая область экрана сменилась — док встаёт заново (чуть позже: пусть WPF сначала узнает её сам)
+                    // рабочая область экрана могла смениться — док встаёт заново (чуть позже: пусть WPF сначала узнает её сам)
                     else if (msg == WM_SETTINGCHANGE)
                     {
                         Dispatcher.BeginInvoke(new Action(ApplyGlass));
-                        if (w.ToInt32() == SPI_SETWORKAREA) Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(WorkAreaChanged));
+                        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(WorkAreaChanged));
                     }
                     else if (msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE) { AppBar.Dirty(); Dispatcher.BeginInvoke(new Action(delegate { Rebuild(); SyncGlass(); })); }
                     else if (msg == WM_WINDOWPOSCHANGED) AppBar.Moved();
@@ -341,153 +346,145 @@ namespace DevTxt.DockApp
             Rebuild();
             if (!demo)
             {
+                // Смена «Панели задач Windows» в настройках: Проводник перезапускается тем же перезапуском, что и везде
+                store.RestartCheck = delegate { return ShellRestart.Check(ShellGoneNow()); };
+                store.RestartStart = delegate { return RestartExplorer("сменой вида панели задач Windows"); };
                 hub.Start();
                 hub.PublishApps(items);
                 ApplyAutoHide();
-                SyncTaskbar();
-                // Раз в секунду: панель задач спрятана и с автоскрытием; не освободилось ли её место (или не занято ли снова)
-                taskbarTimer.Tick += delegate { TrayHost.Keep(); TaskbarSwap.Keep(store.Dir); ReserveCheck(); KeepShown(); KeepStrip(); WatchShell(); };
-                autoHideCheck.Tick += delegate { AutoHideTick(); };
+                SyncAway();
+                // Раз в секунду: не спрятано ли окно, которому место на экране, и есть ли панель задач Проводника
+                taskbarTimer.Tick += delegate { KeepShown(); WatchShell(); };
                 taskbarTimer.Start();
-                hookTimer.Tick += delegate { WinKey.Refresh(); };
-                hookTimer.Start();
                 // Впереди стало другое окно — узнаём сразу, а не через секунду
                 if (!headless) Win.WatchForeground(ForegroundChanged);
                 AppCatalog.Refresh(null);   // список для меню приложений собирается заранее, в фоне
-                // Верхняя полоса, если её включили: часы, громкость и батарея тогда уходят из дока в неё
-                TrayHost.CloseAsked = delegate { Dispatcher.BeginInvoke(new Action(delegate { if (!ended) Quit(); })); };
+                // Верхняя полоса, если её включили
                 SyncTopBar();
                 if (topBar != null) Rebuild();
-                if (store.FullSwap) SyncTaskbar();   // полоса с треем: панель задач Windows прячется целиком
-                // Док закрыт на доработку: один раз предлагаем вернуть панель задач Windows как по умолчанию
-                if (ReworkRules.Ask(TaskbarSwap.Live && !headless, ReworkAnswered())) Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(AskRework));
+                // Первый запуск 0.8: один раз предлагаем компактную панель Windows (ConsentRules). У кого она уже
+                // компактная (обновились с 0.7.x), тому вопрос закрывается сразу — его не будет и потом.
+                bool live = TaskbarMode.Live && !headless && !Probing, compact = TaskbarMode.Compact, answered = store.ConsentAnswered;
+                if (ConsentRules.Settle(live, compact, answered)) store.RememberConsent(true, ConsentRules.Already);
+                else if (ConsentRules.Ask(live, compact, answered)) Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(AskConsent));
             }
         }
 
-        // ───────── Док закрыт на доработку ─────────
-        bool restoring;   // возвращаем панель задач Windows и выходим: SyncTaskbar и сторож оболочки больше ничего не делают
-        ReworkWindow reworkAsk;
+        // Док запущен с --probe: пять секунд на экране — без вопроса про компактную панель (ставит Program)
+        internal static bool Probing;
 
-        string ReworkMarker { get { return store.Dir == null ? null : System.IO.Path.Combine(store.Dir, ReworkRules.Marker); } }
+        // ───────── Компактная панель Windows: вопрос при первом запуске ─────────
+        // Один раз, если панель задач ещё обычная и ответа нет (ConsentRules). «Включить» — то же, что смена настройки
+        // «Панель задач Windows»: значение в реестре и один перезапуск Проводника; «yes» записывает Store.SetTaskbar, только
+        // когда это получилось. Не получилось (Проводник держит core.txt, перезапуск был меньше минуты назад) — окно
+        // остаётся и пишет почему. «Не сейчас», крестик, Esc и Alt+F4 — «no». Окно закрылось выходом дока — не ответ.
+        // Ответ — файл compact-asked.txt рядом с настройками (Store.ConsentAnswered); второй раз не спрашиваем.
+        DialogWindow consentAsk;
 
-        bool ReworkAnswered()
+        void AskConsent()
         {
-            string f = ReworkMarker;
-            try { return f == null || System.IO.File.Exists(f); } catch { return true; }
-        }
-
-        void RememberRework(string answer)
-        {
-            string f = ReworkMarker;
-            if (f == null) return;
-            try { System.IO.Directory.CreateDirectory(store.Dir); System.IO.File.WriteAllText(f, answer + " " + DateTime.Now.ToString("s") + "\r\n"); } catch { }
-        }
-
-        // Окошко с вопросом. «Оставить» и закрытие окна — ответ тоже: второй раз не спрашиваем.
-        void AskRework()
-        {
-            if (ended || restoring || reworkAsk != null || ReworkAnswered()) return;
-            var ask = new ReworkWindow();
-            reworkAsk = ask;
+            if (ended || consentAsk != null || store.ConsentAnswered || TaskbarMode.Compact) return;
+            DialogWindow ask = ConsentView.Window();
+            consentAsk = ask;
+            ask.Act = delegate
+            {
+                if (ended) return "dock.txt закрывается";
+                string no = store.SetTaskbar(true, TaskbarRules.ByConsent);
+                if (no != null) { Log("компактная панель Windows не включена: " + no); return no; }
+                if (hub != null) hub.PublishSettings(true);   // на странице дока в core.txt — новое значение
+                return null;
+            };
             ask.Closed += delegate
             {
-                if (reworkAsk == ask) reworkAsk = null;
-                if (restoring) return;   // панель уже возвращают (из трея или core.txt) — окно закрыли за ненадобностью
-                if (ask.Restore) RestoreWindows("вопросом при запуске");
-                else RememberRework("keep");
+                if (consentAsk == ask) consentAsk = null;
+                if (ConsentRules.RememberNo(ask.ByPerson, ask.Yes)) store.RememberConsent(false, TaskbarRules.ByConsent);
             };
             ask.Show();
             ask.Activate();
         }
 
-        // Вернуть панель задач Windows как по умолчанию и выйти: кнопкой в core.txt, из трея, из меню дока или вопросом
-        // при запуске. Само дело — чуть позже (Restore): core.txt успевает получить ответ, пока хаб ещё на связи.
-        // false — ничего не сделано (не настоящий док, уже выходит).
-        internal bool RestoreWindows(string why)
+        // ───────── Сторож панели задач ─────────
+        // Панели задач Проводника нет 15 секунд подряд (ShellGoneWatch) — маленькое окно «Панель задач пропала» с кнопкой
+        // перезапуска. Сам док Проводник не перезапускает никогда. Пока Проводник остановлен нарочно (core.txt ради
+        // модов Windhawk или идёт перезапуск), время не считается; перезапуск не вернул панель — окно появится снова.
+        // О перезапуске сторож узнаёт и по счётчику (ShellRestart.Started): мгновенный проходит между двумя его взглядами.
+        // Кнопка не сработала — окно остаётся и пишет почему. Панель вернулась — окно закрывается само.
+        readonly ShellGoneWatch shellGone = new ShellGoneWatch();
+        DialogWindow shellGoneAsk;
+        // Уборка за 0.7.x может ещё ждать панели задач Проводника (Legacy.Pending). Сторож делает её, только когда панель
+        // есть уже LegacyAfterTicks взглядов подряд (две секунды): Проводник успел подняться и отвечает, а TaskbarCreated,
+        // если окно дока его слышит, приходит раньше. trayTicks — сколько взглядов подряд панель есть.
+        const int LegacyAfterTicks = 3;
+        bool legacyWaits = true;
+        int trayTicks;
+
+        // Панели задач нет уже 15 секунд после прошлого перезапуска — тогда минута тишины не нужна (RestartRules.Refuse).
+        // Перезапуск, начатый после последнего взгляда сторожа, — ещё не «пропала».
+        bool ShellGoneNow() { return shellGone.Gone(clock.ElapsedMilliseconds, ShellRestart.Started) && ShellWindows.Tray() == IntPtr.Zero; }
+
+        void WatchShell()
         {
-            if (demo || headless || ended || restoring || !TaskbarSwap.Live) return false;
-            restoring = true;
-            if (reworkAsk != null) { ReworkWindow ask = reworkAsk; reworkAsk = null; try { ask.Close(); } catch { } }
-            var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-            later.Tick += delegate { later.Stop(); Restore(why); };
-            later.Start();
-            return true;
+            if (demo || headless || ended || !TaskbarMode.Live) return;
+            bool present = ShellWindows.Tray() != IntPtr.Zero;
+            if (present && shellGoneAsk != null) { DialogWindow was = shellGoneAsk; shellGoneAsk = null; try { was.Close(); } catch { } }
+            // Уборка за 0.7.x ждала Проводника, а его TaskbarCreated пришло раньше, чем окно дока стало его слушать (вход
+            // в Windows: док и Проводник запускаются вместе), — делаем её здесь. Шаги с Windows — один раз за запуск дока.
+            trayTicks = present ? Math.Min(trayTicks + 1, LegacyAfterTicks) : 0;
+            if (legacyWaits && trayTicks >= LegacyAfterTicks)
+            {
+                if (Legacy.Pending(store.Dir)) TaskbarBack("по сторожу: панель задач Проводника на месте");
+                legacyWaits = Legacy.Pending(store.Dir);
+            }
+            bool held = !present && (ShellRestart.Running || ShellRestart.CoreHolds());
+            if (!shellGone.Step(clock.ElapsedMilliseconds, present, held, ShellRestart.Started) || shellGoneAsk != null) return;
+            Log("панели задач Проводника нет " + ShellGoneWatch.MissingMs / 1000 + " секунд — показано окно «Панель задач пропала»");
+            DialogWindow ask = ShellGoneView.Window();
+            shellGoneAsk = ask;
+            ask.Act = delegate
+            {
+                string no = RestartExplorer("кнопкой в окне «Панель задач пропала»");
+                if (no != null) Log("Проводник не перезапущен: " + no);
+                return no;
+            };
+            ask.Closed += delegate { if (shellGoneAsk == ask) shellGoneAsk = null; };
+            ask.Show();
         }
 
-        // По порядку: ответ запомнен; в реестре TabletPostureTaskbar = 0 (compact.txt стёрт); автозапуск выключен;
-        // End отдаёт всё, что док держит (трей, своё место, кнопку Windows, спрятанную панель задач). Потом, если значение
-        // правда поменялось или панели задач Проводника нет, — надёжный перезапуск Проводника. Его поток фоновый и умер бы
-        // вместе с доком, поэтому док закрывается только когда перезапуск закончился (или через RestartWaitMs).
-        void Restore(string why)
+        // Проводник поднял панель задач заново (TaskbarCreated или сторож её увидел): остатки 0.7.x, которые ждали его,
+        // убираются сейчас. when — для журнала.
+        void TaskbarBack(string when)
         {
-            Log("возврат панели задач Windows как по умолчанию: " + why);
-            RememberRework("restore");
-            bool changed = TaskbarSwap.CompactDefault(store.Dir);
-            Autostart.Set(false);
-            End();
-            if (appMenu != null) appMenu.Close();
-            try { Hide(); } catch { }
-            if (!ReworkRules.Restart(changed, TrayHost.ExplorerTray() != IntPtr.Zero))
-            {
-                Log("панель задач Windows и так обычная — Проводник не перезапускается");
-                Close();
-                return;
-            }
-            bool finished = false;
-            var wait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ReworkRules.RestartWaitMs) };
-            Action finish = delegate { if (finished) return; finished = true; wait.Stop(); Close(); };
-            wait.Tick += delegate { Log("перезапуск Проводника не закончился за " + ReworkRules.RestartWaitMs / 1000 + " секунд — док всё равно выходит"); finish(); };
-            wait.Start();
-            Log("перезапуск Проводника: панель задач Windows возвращается");
-            TaskbarSwap.RestartExplorer(delegate(bool ok) { Dispatcher.BeginInvoke(finish); }, Log);
+            if (demo || headless || ended || store.Dir == null) return;
+            List<string> done = Legacy.Undo(store.Dir);
+            if (done.Count > 0) Log("уборка за 0.7.x " + when + ": " + string.Join(", ", done.ToArray()));
         }
 
         // ───────── Верхняя полоса ─────────
-        // Есть, пока включена в настройках, и только у настоящего дока (не снимок, не --demo, не --headless)
+        // Есть, пока выбран вид «Верхняя полоса», и только у настоящего дока (не снимок, не --demo, не --headless)
         void SyncTopBar()
         {
-            bool want = TopBarRules.Wanted(!demo && !headless && !ended, store.BarView);
-            // Сменили вид между верхней полосой и «Панелью»: прежнее окно уходит сразу, новое встаёт на его место. Трей,
-            // спрятанная панель задач и рабочая область остаются как есть — Проводник ничего не замечает.
-            if (want && topBar != null && topBar.PanelMode != (store.View == "panel"))
-            {
-                TopBarWindow old = topBar;
-                topBar = null;
-                try { old.Dismiss(false); } catch { }
-            }
+            bool want = BarMode;
             if (want && topBar == null)
             {
                 var bar = new TopBarWindow(this, store, hub);
                 topBar = bar;
                 bar.Closed += delegate { if (topBar == bar) topBar = null; };
                 PushTopBar();
+                bar.IslandWindow(islandExpanded, islandHwnd);
+                bar.Front(Win.Foreground());   // программа впереди — сразу, не дожидаясь смены окна
                 bar.Show();
             }
             else if (!want && topBar != null)
             {
                 TopBarWindow bar = topBar;
                 topBar = null;
-                TrayHost.Stop();   // значки возвращаются в трей Проводника раньше, чем он покажет свою панель (SyncTaskbar)
-                WorkArea.Release();   // низ рабочей области — снова за Проводником, до того как полоса отдаст место сверху
                 bar.Dismiss(true);   // уезжает вверх; место сверху отдаётся при закрытии
             }
-            // Полоса есть — в ней трей; с ним она вместе с доком целиком заменяет панель задач Windows (store.FullSwap).
-            // Трей не поднялся — полоса живёт без него, а панель задач не прячется: без неё пропали бы значки программ.
-            if (topBar != null && !TrayHost.Active && !trayFailed)
-            {
-                trayFailed = !TrayHost.Start(store.Dir);
-                if (trayFailed) Log("окно трея не создалось — панель задач Windows остаётся");
-            }
-            store.FullSwap = topBar != null && TrayHost.Active;
             if (topBar != null) { topBar.ApplySettings(); topBar.SetAway(fullscreen); }
         }
 
-        // Режим верхней полосы: она вместо панели задач, дока внизу нет совсем (окно спрятано, места у Windows не занимает).
-        // Значки и окна по-прежнему знает док — полоса их только показывает (BarItems) и зовёт его по щелчку (Bar*).
-        bool BarMode { get { return TopBarRules.Wanted(!demo && !headless && !ended, store.BarView); } }
-
-        bool trayFailed;   // окно трея не создалось в этом запуске — второй раз не пробуем
-        readonly ShellWatch shellWatch = new ShellWatch();   // вид «compact»: пропала панель задач Проводника — перезапустить его
+        // Верхняя полоса на экране: она рядом с панелью задач Windows, дока внизу нет
+        bool BarMode { get { return TopBarRules.Wanted(!demo && !headless && !ended, store.TopBar); } }
 
         static readonly object logGate = new object();
         void Log(string text)
@@ -497,40 +494,28 @@ namespace DevTxt.DockApp
             try { lock (logGate) System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "dock.log"), DateTime.Now.ToString("s") + " " + text + "\r\n"); } catch { }
         }
 
-        // Перезапустить Проводник надёжно (TaskbarSwap.RestartExplorer): кнопкой в core.txt, из меню, ради компактной
-        // панели или сторожем оболочки. Окно трея дока перед этим уходит и должно уйти на самом деле (в виде «compact»
-        // его и нет). why — для журнала. false — ничего не сделано.
-        internal bool RestartExplorer(string why)
+        // Перезапустить Проводник (ShellRestart): кнопкой в core.txt, из его трея, из меню, сменой настройки «Панель задач
+        // Windows», ответом «Включить» и кнопкой в окне «Панель задач пропала». why — для журнала. null — перезапуск начат;
+        // иначе — почему нет (уже идёт, был меньше минуты назад, Проводник остановлен core.txt, док не настоящий).
+        // Минута тишины не мешает, если панели задач нет уже 15 секунд после прошлого перезапуска (ShellGoneNow).
+        internal string RestartExplorer(string why)
         {
-            if (demo || headless || ended || !TaskbarSwap.Live) return false;
+            if (demo || headless || ended) return "Проводник перезапускает только настоящий док";
             if (why != null) Log("перезапуск Проводника: " + why);
-            shellWatch.Restarted(clock.ElapsedMilliseconds);
-            if (!TrayHost.Suspend()) { Log("окно трея дока не ушло — Проводник не перезапускается"); return false; }
-            TaskbarSwap.RestartExplorer(null, Log);
-            return true;
+            return ShellRestart.Start(Log, ShellGoneNow());
         }
 
-        // Раз в секунду, вид «compact»: панели задач Проводника нет 15 секунд подряд — перезапуск (ShellWatch)
-        void WatchShell()
-        {
-            if (demo || headless || ended || restoring || !TaskbarSwap.Live || !store.Compact) return;
-            if (shellWatch.Step(clock.ElapsedMilliseconds, TrayHost.ExplorerTray() != IntPtr.Zero))
-                RestartExplorer("панели задач Проводника нет " + ShellWatch.MissingMs / 1000 + " секунд");
-        }
-
-        // Что показать на полосе: звук, батарея, остров, разделы меню из хаба (программу впереди она смотрит сама)
+        // Что показать на полосе: звук, батарея, остров, «Не беспокоить», погода, события и корзина
         void PushTopBar()
         {
             if (topBar == null || ended) return;
-            topBar.Feed(hasVolume, volLevel, volMuted, battery, island, menus, Quiet);
-            PushApps();
+            topBar.Feed(hasVolume, volLevel, volMuted, battery, island, Quiet);
+            PushExtras();
         }
 
-        // Значки программ — на полосу: те же, что в доке, с тем, впереди ли окно и просит ли оно внимания
-        void PushApps()
+        void PushExtras()
         {
             if (topBar == null || ended) return;
-            topBar.SetApps(BarItems());
             topBar.SetExtras(BarExtrasNow());
         }
 
@@ -541,111 +526,57 @@ namespace DevTxt.DockApp
             return new BarExtras { Weather = weather, Calendar = calendar, Bin = BinVisible, BinData = bin };
         }
 
-        IntPtr barFg;   // окно впереди для полосы: свои окна (меню, панели) не в счёт — остаётся то, что было до них
-
-        List<BarItem> BarItems()
+        // ───────── Для верхней полосы: то же, что меню и виджеты дока ─────────
+        // «Выключить верхнюю полосу» (её меню) или её закрыли снаружи (WM_CLOSE): вид «нет» сохраняется, док работает
+        // дальше. Только для полосы, которая сейчас на экране: закрытая при выходе дока или уже сменённая — не в счёт.
+        internal void BarOff(TopBarWindow bar)
         {
-            IntPtr f = fg;
-            if (f != IntPtr.Zero && BarWin.Pid(f) != BarWin.Self) barFg = f;
-            var list = new List<BarItem>();
-            foreach (DockItem i in items)
-                list.Add(new BarItem
-                {
-                    Item = i, Key = i.Key ?? i.Path ?? i.Name, Name = i.Name ?? "", Pinned = i.Pinned, Running = i.Running, Windows = i.Windows.Count,
-                    Active = barFg != IntPtr.Zero && i.Windows.Contains(barFg), Flashing = PhaseOf(i) != AttentionPhase.None,
-                    Unread = BadgeFor(i)   // kapsula.unread по файлу программы — как счётчики дока
-                });
-            return list;
+            if (ended || bar == null || bar != topBar || bar.Gone || store.View != "topbar") return;
+            store.View = "none";
+            store.Save();
+            SettingsChanged();
         }
 
-        // ───────── Для верхней полосы: то же, что щелчки и меню дока ─────────
-        internal FrameworkElement BarFace(DockItem item, double px) { return item == null ? new Border { Width = px, Height = px } : Face(item, px); }
+        // «Параметры dock.txt…» — страница дока в core.txt (core show {page: "app:dock"}), как «Настройки» в меню дока
+        internal void BarOpenSettings() { OpenSettings(); }
 
-        internal void BarClick(DockItem item)
+        // WM_POWERBROADCAST у окна полосы: батарея перечитывается сразу, не дожидаясь секундного таймера
+        internal void BarPower()
         {
-            if (item == null || ended) return;
-            Clicked(item, Find("item:" + item.Key), false);
+            if (ended) return;
+            battery = Power.Read();
+            PushTopBar();
         }
 
-        // Пункт меню значка на полосе (TopBarRules.ItemRows) или средняя кнопка («new»)
-        internal void BarAct(DockItem item, string act)
+        // Разделы наших приложений для меню программы впереди (<app>.menu из хаба)
+        readonly Dictionary<string, MenuSection> barSections = new Dictionary<string, MenuSection>();
+
+        internal List<MenuSection> BarSections() { return new List<MenuSection>(barSections.Values); }
+
+        // <app>.menu: раздел приложения появился, поменялся или ушёл (data == null — его bye)
+        internal void HubMenu(string topic, object data)
         {
-            if (item == null || demo || ended || act == null) return;
-            try
-            {
-                if (act.StartsWith("win:"))
-                {
-                    int n;
-                    if (int.TryParse(act.Substring(4), out n) && n >= 0 && n < item.Windows.Count) Win.Activate(item.Windows[n]);
-                    return;
-                }
-                switch (act)
-                {
-                    case "new": Shell.Launch(item); return;
-                    case "reveal": if (item.App == null) Shell.Reveal(item.Path); return;
-                    case "pin": store.PinItem(item); SettingsChanged(); return;
-                    case "unpin": store.UnpinItem(item); SettingsChanged(); return;
-                    case "close": if (item.Windows.Count > 0) Win.Close(item.Windows[0]); return;
-                    case "closeall": foreach (IntPtr h in item.Windows.ToArray()) Win.Close(h); return;
-                }
-            }
-            catch { }   // программа не запустилась или не дала себя тронуть — как у панели задач, ничего не происходит
+            if (ended || topic == null || !topic.EndsWith(".menu")) return;
+            string app = topic.Substring(0, topic.Length - 5);
+            if (app.Length == 0 || app.IndexOf('.') >= 0) return;
+            MenuSection s = TopBarRules.Section(data, app);
+            if (s == null) barSections.Remove(app);
+            else barSections[app] = s;
         }
 
-        internal BarItemInfo BarInfo(DockItem item)
-        {
-            var info = new BarItemInfo { Name = item.Name ?? "", CanPin = item.CanPin, Pinned = item.Pinned, Running = item.Running, Store = item.App != null };
-            for (int i = 0; i < item.Windows.Count; i++)
-            {
-                IntPtr h = item.Windows[i];
-                info.Titles.Add(TitleOf(h));
-                if (h == barFg) info.Active = i;
-            }
-            return info;
-        }
+        // Корзина на полосе: щелчок (и правый тоже) — меню бака, то же, что у бака дока. chosen — перед действием любого
+        // пункта: полоса так узнаёт, что пункт сам уводит фокус (каждый открывает окно Проводника или metla.txt)
+        internal PopMenu BarBinMenu(Action chosen) { return BuildBinMenu(chosen); }
 
-        // Имя процесса программы без .exe — по нему ищется раздел её меню из хаба (<app>.menu)
-        internal string BarProcess(DockItem item)
-        {
-            string exe = Logic.ExeOf(item);
-            return string.IsNullOrEmpty(exe) ? "" : System.IO.Path.GetFileNameWithoutExtension(exe);
-        }
+        // Ctrl+Alt+F2 правда за полосой на экране — так и публикуется в dock.keys (не по одной настройке: сочетание могла
+        // держать другая программа)
+        internal bool BarKeyOn { get { return topBar != null && topBar.HotKeyOn; } }
 
-        internal List<PreviewCard> BarCards(DockItem item) { return item == null ? new List<PreviewCard>() : PreviewCards(item); }
+        // Полоса взяла или отдала Ctrl+Alt+F2: core.txt узнаёт об этом сразу (одно и то же второй раз не уходит)
+        internal void BarKeysChanged() { if (!ended && hub != null) hub.PublishFamily(); }
 
-        // Закреплённый значок перенесли на полосе на место to среди закреплённых
-        internal void BarMove(DockItem item, int to)
-        {
-            if (item == null || demo || ended) return;
-            List<DockItem> pinned = items.FindAll(delegate(DockItem i) { return i.Pinned; });
-            int from = pinned.FindIndex(delegate(DockItem i) { return i.Key == item.Key; });
-            if (from < 0 || to < 0 || to >= pinned.Count || to == from) return;
-            if (!store.Move(store.Pins.IndexOf(pinned[from].Pin), store.Pins.IndexOf(pinned[to].Pin))) return;
-            items = Collect();
-            Rebuild();
-            if (hub != null) hub.PublishApps(items);
-        }
-
-        // Меню дока (настройки и выход) — по правому щелчку на пустом месте полосы
-        internal PopMenu BarSettings() { return BuildMenu(null); }
-
-        // Корзина на полосе: щелчок — как по баку («open»), правый щелчок — меню бака
-        internal string BarBin(string act) { return ended ? null : BinAction(act); }
-        internal PopMenu BarBinMenu() { return BuildBinMenu(); }
-
-        // Файлы над значком на полосе: примет ли их программа (обычная, со своим .exe)
-        internal bool BarDropAccepts(DockItem item) { return item != null && !demo && !ended && OpenWith.Accepts(item, System.IO.File.Exists); }
-
-        // Файлы бросили на значок на полосе — программа открывает их, как в доке (FilesDropped). Windows не смогла её
-        // запустить — ничего не происходит.
-        internal void BarDrop(DockItem item, string[] files)
-        {
-            if (!BarDropAccepts(item)) return;
-            List<string> paths = BinRules.DropPaths(files, delegate(string p) { return System.IO.File.Exists(p) || System.IO.Directory.Exists(p); });
-            string args = OpenWith.Arguments(item.Pin != null ? item.Pin.Args : null, paths);
-            if (args == null) return;
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate { try { Shell.OpenWith(item, args); } catch { } }));
-        }
+        // Запись полосы в журнал дока (dock.log)
+        internal void BarLog(string text) { Log("верхняя полоса: " + text); }
 
         // Ползунок громкости в быстрых настройках: звук меняется сразу; сдвинули с нуля — «без звука» снимается
         internal void BarVolume(double level)
@@ -660,29 +591,12 @@ namespace DevTxt.DockApp
         internal bool BarFocusReal { get { return hub != null && hub.Has("core", Family.FocusSet); } }
         internal bool BarFocusToggle() { return BarFocusReal && hub.SetFocus(!Quiet); }
 
-        // Окно закрыли крестиком в панели под значком — перечитываем окна чуть позже, когда оно исчезнет
-        internal void BarRefreshSoon()
-        {
-            previewPolls = 8;
-            previewPoll.Stop(); previewPoll.Start();
-        }
-
-        // Пока полоса есть, часы, громкость и батарея — в ней, а не в доке
-        bool WidgetOn(string key) { return store.On(key) && TopBarRules.DockShows(key, topBar != null); }
-
-        // Для полосы: значок дока с этим окном (null — такого нет: программа не закреплена и запущенные не показываются)
-        internal DockItem ItemOf(IntPtr hwnd)
-        {
-            if (hwnd == IntPtr.Zero) return null;
-            return items.Find(delegate(DockItem i) { return i.Windows.Contains(hwnd); });
-        }
+        // Виджет в доке: включён ли он в настройках (в 0.8 дока на экране нет — это для вида «Док» в снимках)
+        bool WidgetOn(string key) { return store.On(key); }
 
         internal void BarWheel(int delta) { VolumeWheel(delta); }
         internal void BarMute() { VolumeMute(); }
         internal void BarGame() { if (!ended) SyncGame(); }
-        internal void BarPinned() { SettingsChanged(); }
-
-        internal bool Demoing { get { return demo; } }
 
         // Для снимков (--demo --bin): full — в корзине 12 объектов, empty — пусто, offline — metla.txt не на связи
         internal void DemoBin(string kind)
@@ -702,106 +616,26 @@ namespace DevTxt.DockApp
         }
 
         readonly DispatcherTimer taskbarTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        readonly DispatcherTimer hookTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-
-        // Панель задач Windows, своё место дока и кнопка Windows — по настройкам. Место отдаётся раньше, чем возвращается
-        // панель Windows: она сразу встаёт туда, где была, а не над полосой дока.
-        void SyncTaskbar()
-        {
-            // После End — ничего: иначе TaskbarCreated, который рассылает уходящий трей, вернул бы компактную панель
-            // и перезапустил Проводник прямо при выходе. Так же, пока панель задач возвращается как была (RestoreWindows).
-            if (demo || headless || ended || restoring) return;
-            if (store.ReplaceTaskbar) TaskbarSwap.Take(store.Dir);
-            else
-            {
-                if (AppBar.Remove()) Rebuild();
-                TaskbarSwap.Give(store.Dir);
-            }
-            // Панель Windows спряталась — её место освободилось: полоса дока опускается к самому краю
-            if (store.ReplaceTaskbar) { AppBar.Dirty(); Rebuild(); KickAutoHide(); }
-            WinKey.Sync(store.ReplaceTaskbar && store.WinKey, store.ReplaceTaskbar, Dispatcher, WinPressed, WinDigitPressed);
-            // Вид «compact»: компактная панель Windows включается (TabletPostureTaskbar = 1, CompactRules.Target). Пришлось
-            // поменять значение — Проводник перезапускается сразу, и при запуске дока тоже (CompactRules.Restart): своего
-            // «Shell_TrayWnd» в этом виде нет, новому Проводнику ждать некого. В остальных видах (на доработке) её не трогаем.
-            string compact = TaskbarSwap.Live ? CompactRules.Target(store.View) : null;
-            bool changed = compact != null && TaskbarSwap.CompactFor(store.Dir, compact);
-            if (CompactRules.Restart(compact, changed))
-            {
-                Log("компактная панель Windows включена в реестре — Проводник перезапускается");
-                RestartExplorer(null);
-            }
-            // Выбрана панель Windows — дока не видно (он остаётся запущенным: настройки, счётчики, меню приложений)
-            SyncAway();
-            KeepStrip();
-        }
-
-        // Верхняя полоса вместо панели задач: пустой полосы, которую Проводник держит внизу за спрятанной панелью, не
-        // остаётся — рабочая область опускается до низа монитора (StripRules, WorkArea). Иначе — какой её ставит Проводник.
-        void KeepStrip()
-        {
-            if (demo || headless) return;
-            // «Панель» оставляет внизу свою свёрнутую полосу (ReservePx), верхняя полоса — ничего
-            WorkArea.Keep(!ended && StripRules.Wanted(BarMode && topBar != null, store.FullSwap, TaskbarSwap.Active), topBar != null ? topBar.ReservePx : 0);
-        }
-
-        // Одиночное нажатие кнопки Windows. Поверх игры или видео на весь экран (на любом мониторе: фокус у игры) не
-        // открывается ничего: перехватчик уже не пустил нажатие в «Пуск», а меню приложений не открываем мы. Игра само
-        // нажатие получила и фокус не теряет. Закрыть уже открытое меню можно. Ответ нужен в эту же секунду, поэтому
-        // проверяем сами — общим правилом семьи.
-        void WinPressed()
-        {
-            if (ended) return;
-            if (appMenu == null && FullScreen.Ahead()) return;
-            // Библиотека программ раскрывается из острова kapsula.txt (library.toggle); kapsula нет или она не умеет —
-            // прежнее меню приложений дока. Уже открытое меню дока закрывается им же.
-            if (appMenu == null && !demo && hub != null && hub.Has("kapsula", "library.toggle")) { hub.Send("kapsula", "library.toggle", null); return; }
-            ToggleApps();
-        }
-
-        // Win+1…9: закреплённое приложение с этим номером — как щелчок по его значку. Перехватчик уже не пустил цифру
-        // в Windows; поверх игры он её и не берёт, а если игра вышла вперёд только что, здесь — ещё одна проверка: фокус
-        // остаётся у игры. Окна перечитываются тут же: порядок «следующего окна» должен быть свежим.
-        void WinDigitPressed(int index)
-        {
-            if (ended || demo) return;
-            if (away || FullScreen.Ahead()) return;
-            Refresh();
-            DockItem item;
-            Click what;
-            IntPtr target;
-            if (!WinDigit.Decide(items, index, Win.Foreground(), out item, out what, out target)) return;
-            Slot slot = Find("item:" + item.Key);
-            try
-            {
-                if (what == Click.Launch) { Shell.Launch(item); if (slot != null) Bounce(slot); }
-                else if (what == Click.Minimize) Win.Minimize(target);
-                else Win.Activate(target);
-            }
-            catch { }   // программа не запустилась — как и у «Пуска», ничего не происходит
-        }
 
         // Всё, что тикает и слушает, останавливается один раз
         void End()
         {
             if (ended) return;
             ended = true;
-            refresh.Stop(); edge.Stop(); minute.Stop(); taskbarTimer.Stop(); hookTimer.Stop(); shellTimer.Stop(); autoHideCheck.Stop();
+            refresh.Stop(); edge.Stop(); minute.Stop(); taskbarTimer.Stop(); shellTimer.Stop();
             previewOpen.Stop(); previewShut.Stop(); previewPoll.Stop();
             if (preview != null) { try { preview.Close(); } catch { } preview = null; }
             StopLoop();
             if (glass != null) glass.Hide();
             Win.Unwatch();
             if (shellOn) { Win.UnwatchShell(me); shellOn = false; }
-            // Док уходит — его место у Windows освобождается, панель задач и кнопка Windows возвращаются такими, какими были;
-            // верхняя полоса закрывается и тоже отдаёт своё место
-            WorkArea.Release();   // низ рабочей области — снова за Проводником (StripRules)
+            // Док уходит — его место у Windows освобождается; верхняя полоса закрывается и тоже отдаёт своё место.
+            // Панель задач Windows док не трогал — отдавать ей нечего.
             if (topBar != null) { TopBarWindow bar = topBar; topBar = null; try { bar.Dismiss(false); } catch { } }
             TopAppBar.Remove();
-            WinKey.Stop();
             AppBar.Remove();
-            TrayHost.Stop();   // значки — обратно в трей Проводника
-            store.FullSwap = false;
-            if (!demo && !headless) TaskbarSwap.Give(store.Dir);
+            if (consentAsk != null) { DialogWindow ask = consentAsk; consentAsk = null; try { ask.Close(); } catch { } }
+            if (shellGoneAsk != null) { DialogWindow ask = shellGoneAsk; shellGoneAsk = null; try { ask.Close(); } catch { } }
             if (audio != null) audio.Close();
             if (hub != null) hub.Stop();
         }
@@ -841,22 +675,24 @@ namespace DevTxt.DockApp
                 bool metla = BinRules.MetlaInstalled;
                 if (metla != binInstalled) { binInstalled = metla; widgetsDirty = true; }
             }
+            // Полный экран, по которому полоса ушла, и программа впереди — не устарели ли (Windows могла не сообщить)
+            if (topBar != null) topBar.Recheck();
             PushTopBar();   // часы, батарея и окно впереди на верхней полосе
             bool due = !shellOn || clock.ElapsedMilliseconds - lastCollect >= FallbackMs;
             if (due || widgetsDirty || SystemParameters.WorkArea != work) { Refresh(); return; }
             if (fg != was) { attention.Clear(fg); SyncDots(); }
         }
 
-        // Рабочая область экрана сменилась (своя полоса заняла место или отдала его, сменили разрешение)
+        // Общие настройки Windows сменились: если с ними сменилась рабочая область (своя полоса заняла место или отдала
+        // его, сменили разрешение), док встаёт заново
         void WorkAreaChanged()
         {
             if (ended || demo) return;
-            KeepStrip();   // Проводник посчитал её заново и снова держит место внизу — при верхней полосе опускаем
             if (SystemParameters.WorkArea != work) Refresh();
         }
 
-        // Перечитать окна и поменять док, только если что-то изменилось. По сообщению Windows, на всякий случай раз в 12 с,
-        // перед Win+цифрой, пока над значком открыта панель с окнами.
+        // Перечитать окна и поменять док, только если что-то изменилось. По сообщению Windows, на всякий случай раз в 12 с
+        // и пока над значком открыта панель с окнами.
         void Refresh()
         {
             SyncGame();
@@ -900,6 +736,7 @@ namespace DevTxt.DockApp
             {
                 fgPending = false;
                 if (ended) return;
+                if (topBar != null) topBar.Front(Win.Foreground());   // программа впереди на полосе — с тем же событием Windows
                 if (!shellOn) { Refresh(); return; }
                 SyncGame();
                 fg = Win.Foreground();
@@ -1030,14 +867,14 @@ namespace DevTxt.DockApp
             if (!hubRaw.TryGetValue(topic, out was)) was = "";
             if (was == raw) return;
             hubRaw[topic] = raw;
-            // Для верхней полосы: где остров kapsula.txt и разделы меню наших приложений — док от них не меняется
-            if (topic == TopBarRules.IslandTopic) { island = TopBarRules.Island(data, island); PushTopBar(); return; }
-            if (topic.EndsWith(".menu"))
+            // Для верхней полосы: где остров kapsula.txt — док от этого не меняется
+            if (topic == TopBarRules.IslandTopic)
             {
-                string app = topic.Substring(0, topic.Length - 5);
-                MenuSection section = TopBarRules.Section(data, app);
-                if (section == null) menus.Remove(app); else menus[app] = section;
+                island = TopBarRules.Island(data, island);
+                islandHwnd = TopBarRules.IslandHwnd(data);           // 0 — kapsula.txt ушла, острова нет в полосе или окна не назвала
+                islandExpanded = TopBarRules.IslandExpanded(data);
                 PushTopBar();
+                if (topBar != null) topBar.IslandWindow(islandExpanded, islandHwnd);
                 return;
             }
             if (topic == "kapsula.media") media = MediaInfo.From(data);
@@ -1052,13 +889,17 @@ namespace DevTxt.DockApp
         // Хаб пропал целиком (core.txt закрыли): того, что присылала Kapsula, больше не знаем
         internal void HubGone()
         {
-            if (ended || hubRaw.Count == 0) return;
+            if (ended) return;
+            barSections.Clear();   // разделы приложений в меню программы — тоже из хаба
+            if (hubRaw.Count == 0) return;
             hubRaw.Clear();
             media = null; weather = null; calendar = null; unread = null; bin = null;
             island = double.NaN;
-            menus.Clear();
+            islandHwnd = 0;
+            islandExpanded = false;
             Rebuild();
             PushTopBar();
+            if (topBar != null) topBar.IslandWindow(false, 0);
         }
 
         // ───────── Семья dev.txt ─────────
@@ -1080,7 +921,6 @@ namespace DevTxt.DockApp
         void SyncGame()
         {
             bool full = GameNow();
-            WinKey.Game = full;   // в игре Win+цифра остаётся игре
             if (full == fullscreen) return;
             fullscreen = full;
             SyncAway();
@@ -1100,7 +940,7 @@ namespace DevTxt.DockApp
         // «Не беспокоить» в core.txt: док не привлекает внимание движением (счётчики остаются, только не выскакивают)
         bool Quiet { get { return hub != null && hub.Focus; } }
 
-        // Автоскрытие из меню дока и из трея core.txt (пункт dock.tray «Автоскрытие»)
+        // Автоскрытие дока из его меню (вид «Док»)
         internal void ToggleAutoHide()
         {
             store.AutoHide = !store.AutoHide;
@@ -1109,13 +949,13 @@ namespace DevTxt.DockApp
         }
 
         // Для проверок (--testhook, команда test.state): что док сейчас решил. local — своя проверка прямо сейчас,
-        // screen — окно впереди на главном мониторе, coreGame — что сказал core.txt; taskbarTaken и winKeyHooked —
-        // спрятана ли панель задач и перехвачена ли кнопка Windows (без окна — никогда)
+        // screen — окно впереди на главном мониторе, coreGame — что сказал core.txt; taskbar — компактная ли панель
+        // Windows (только чтение), restarting — идёт ли перезапуск Проводника, shellMissing — панели задач сейчас нет
         internal Dictionary<string, object> TestState()
         {
             return HubLink.Msg("fullscreen", fullscreen, "away", away, "local", FullScreen.Ahead(), "screen", Win.OnDockScreen(Win.Foreground()),
-                "coreOnline", hub != null && hub.CoreOnline, "coreGame", hub != null && hub.Game, "quiet", Quiet,
-                "autoHide", store.AutoHide, "taskbarTaken", TaskbarSwap.Active, "winKeyHooked", WinKey.Installed, "winDigits", WinKey.Digits, "bin", BinState(),
+                "coreOnline", hub != null && hub.CoreOnline, "coreGame", hub != null && hub.Game, "quiet", Quiet, "view", store.View,
+                "autoHide", store.AutoHide, "taskbar", TaskbarRules.Value(TaskbarMode.Compact), "restarting", ShellRestart.Running, "shellMissing", shellGone.Missing, "bin", BinState(),
                 "appBar", AppBarState(), "edgeDwellMs", EdgeReveal.DwellMs, "shellHook", shellOn, "fallbackMs", FallbackMs, "attention", AttentionState(),
                 "topBar", topBar != null ? topBar.TestState() : HubLink.Msg("on", false, "setting", store.TopBar, "registered", TopAppBar.Registered));
         }
@@ -1139,56 +979,9 @@ namespace DevTxt.DockApp
             PxRect mon;
             bool known = Win.PrimaryMonitor(out mon);
             int h = AppBarRules.Height(RestDip, Scale);
-            PxRect r = AppBar.Registered ? AppBar.Band : AppBarRules.Ask(mon, AppBarRules.Missing(h, reserve), reserve);
-            return HubLink.Msg("wanted", known && !BarMode && AppBarRules.Wanted(true, store.ReplaceTaskbar, store.AutoHide, true), "registered", AppBar.Registered,
-                "height", h, "reserved", reserve, "restDip", RestDip, "scale", Scale, "rect", new object[] { r.L, r.T, r.R, r.B });
-        }
-
-        // Сколько внизу главного монитора держит спрятанная доком панель задач (без автоскрытия) и на каком мониторе
-        // это посчитано — по ним своя полоса и низ дока (AppBarRules.Reserved, Missing, BottomPx)
-        int reserve;
-        PxRect reserveMon;
-
-        int TaskbarReserve(PxRect mon)
-        {
-            if (demo || headless || !store.ReplaceTaskbar || !TaskbarSwap.Active) return 0;
-            PxRect bar;
-            bool autoHidden;
-            if (!TaskbarSwap.Where(out bar, out autoHidden)) return 0;
-            // Не больше, чем на самом деле держат полосы внизу (по рабочей области): компактная панель Windows держит
-            // меньше, чем её окно
-            PxRect wk;
-            int held = Win.PrimaryWork(out wk) ? AppBarRules.Held(mon, wk, AppBar.Registered, AppBar.Band) : mon.B - bar.T;
-            return AppBarRules.Reserved(mon, bar, autoHidden, held);
-        }
-
-        // Автоскрытие спрятанной панели задач: Проводник включает его не сразу, а иногда не принимает с первого раза.
-        // Несколько раз по таймеру (не останавливая окно дока) просим ещё раз и смотрим, не освободилось ли её место.
-        readonly DispatcherTimer autoHideCheck = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(AppBarRules.RecheckMs) };
-        int autoHideTries;
-
-        void KickAutoHide()
-        {
-            if (demo || headless || ended || !store.ReplaceTaskbar || autoHideCheck.IsEnabled) return;
-            autoHideTries = AppBarRules.RecheckTries;
-            autoHideCheck.Start();
-        }
-
-        void AutoHideTick()
-        {
-            if (ended || !store.ReplaceTaskbar || !TaskbarSwap.Active) { autoHideCheck.Stop(); return; }
-            bool on = TaskbarSwap.EnsureAutoHide();
-            ReserveCheck();
-            if (on || --autoHideTries <= 0) autoHideCheck.Stop();
-        }
-
-        // Место под спрятанной панелью задач освободилось или снова занято — своя полоса и док встают заново
-        void ReserveCheck()
-        {
-            if (demo || headless || ended || me == IntPtr.Zero) return;
-            PxRect mon;
-            if (!Win.PrimaryMonitor(out mon)) return;
-            if (TaskbarReserve(mon) != reserve) { AppBar.Dirty(); Rebuild(); }
+            PxRect r = AppBar.Registered ? AppBar.Band : AppBarRules.Propose(mon, h);
+            return HubLink.Msg("wanted", known && AppBarRules.Wanted(true, store.DockView, store.AutoHide), "registered", AppBar.Registered,
+                "height", h, "restDip", RestDip, "scale", Scale, "rect", new object[] { r.L, r.T, r.R, r.B });
         }
 
         object[] AttentionState()
@@ -1202,42 +995,26 @@ namespace DevTxt.DockApp
             return list.ToArray();
         }
 
-        // Занять своё место у Windows или отдать его — по настройкам. true — полоса появилась, ушла или сдвинулась.
-        // Своё место занимается только после того, как панель задач спрятана (AppBarRules.Wanted, taken), и перед этим
-        // ещё раз проверяется её автоскрытие: нет его — просим снова, а пока Windows держит её место, занимаем только
-        // недостающее до высоты дока (AppBarRules.Missing), и док стоит у самого низа монитора.
+        // Занять своё место у Windows или отдать его — по настройкам (только вид «Док» без автоскрытия). true — полоса
+        // появилась, ушла или сдвинулась. Где ей встать рядом с панелью задач Windows, решает сама Windows.
         bool SyncAppBar()
         {
-            reserve = 0;
             if (demo || headless || me == IntPtr.Zero || ended) return false;
             PxRect mon;
             bool known = Win.PrimaryMonitor(out mon);
-            if (known && store.ReplaceTaskbar && TaskbarSwap.Active)
-            {
-                if (!TaskbarSwap.EnsureAutoHide()) KickAutoHide();
-                reserve = TaskbarReserve(mon);
-                reserveMon = mon;
-            }
-            // С верхней полосой дока внизу нет — и места внизу он не держит
-            bool want = known && !BarMode && AppBarRules.Wanted(true, store.ReplaceTaskbar, store.AutoHide, TaskbarSwap.Taken);
-            if (!want) return AppBar.Sync(me, store.Dir, false, new PxRect(), 0, 0);
-            return AppBar.Sync(me, store.Dir, true, mon, AppBarRules.Height(RestDip, Scale), reserve);
+            bool want = known && AppBarRules.Wanted(true, store.DockView, store.AutoHide);
+            if (!want) return AppBar.Sync(me, store.Dir, false, new PxRect(), 0);
+            return AppBar.Sync(me, store.Dir, true, mon, AppBarRules.Height(RestDip, Scale));
         }
 
         // Где стоит док: рабочая область главного монитора, а пока он занял своё место — по низу этого места
-        // (рабочая область тогда кончается над ним). Если ниже осталось только место спрятанной панели задач
-        // (Windows не включила ей автоскрытие) — у самого низа монитора, поверх этого места (AppBarRules.BottomPx).
+        // (рабочая область тогда кончается над ним)
         Rect Area
         {
             get
             {
-                int above;
-                PxRect wk;
-                if (AppBar.Registered) above = AppBar.Band.B;
-                else if (reserve > 0 && Win.PrimaryWork(out wk)) above = wk.B;
-                else return work;
-                int bottomPx = AppBarRules.BottomPx(reserveMon, above, reserve);
-                double bottom = AppBarRules.BottomDip(new PxRect(0, 0, 0, bottomPx), Scale);
+                if (!AppBar.Registered) return work;
+                double bottom = AppBarRules.BottomDip(AppBar.Band, Scale);
                 return new Rect(work.Left, work.Top, work.Width, Math.Max(0, bottom - work.Top));
             }
         }
@@ -1393,7 +1170,9 @@ namespace DevTxt.DockApp
             }));
         }
 
-        PopMenu BuildBinMenu()
+        PopMenu BuildBinMenu() { return BuildBinMenu(null); }
+
+        PopMenu BuildBinMenu(Action chosen)
         {
             var menu = new PopMenu();
             foreach (BinRow r in BinMenu())
@@ -1401,7 +1180,7 @@ namespace DevTxt.DockApp
                 if (r.Line) { menu.Line(); continue; }
                 if (r.Act == null) { menu.Item(r.Label, false, null); continue; }   // сведение: сколько лежит, неактивно
                 string act = r.Act;
-                menu.Item(r.Label, false, r.Enabled ? new Action(delegate { BinAction(act); }) : null);
+                menu.Item(r.Label, false, r.Enabled ? new Action(delegate { if (chosen != null) chosen(); BinAction(act); }) : null);
             }
             return menu;
         }
@@ -1437,7 +1216,7 @@ namespace DevTxt.DockApp
             if (!demo) items = Collect();
             Rebuild();
             ApplyAutoHide();
-            SyncTaskbar();
+            SyncAway();
             if (hub != null) { hub.PublishSettings(true); hub.PublishApps(items); hub.PublishFamily(); }
         }
 
@@ -1906,7 +1685,7 @@ namespace DevTxt.DockApp
             lastHiddenY = HiddenY;
             if (animate) StartLoop();
             if (hub != null) hub.PublishWidgets(shown, Badges());
-            PushApps();
+            PushExtras();
         }
 
         // Точка под значком: нет окон — нет точки; окно программы впереди — точка шире и ярче; окно просит внимания
@@ -1929,7 +1708,6 @@ namespace DevTxt.DockApp
                 any = true;
             }
             if (any) Kick();
-            PushApps();   // те же перемены — на полосе: полоска под значком, оранжевая подложка
         }
 
         // Счётчики, которые сейчас нарисованы: для состояния dock.widgets
@@ -2324,11 +2102,11 @@ namespace DevTxt.DockApp
             Glide();
         }
 
-        // Дока не должно быть видно совсем: впереди игра или видео на весь экран, или выбрана панель задач Windows.
+        // Дока не должно быть видно совсем: впереди игра или видео на весь экран, или вид «Док» не выбран (в 0.8 его нет).
         // Он уезжает за край и только потом окно прячется; возвращается — так же, выезжая.
         void SyncAway()
         {
-            bool want = Presence.Away(fullscreen, store.LiveBar, BarMode);
+            bool want = Presence.Away(fullscreen, store.DockView);
             if (want == away) return;
             away = want;
             if (away) ClosePreview(true);   // игра или видео на весь экран — панели с окнами тоже не место
@@ -2352,8 +2130,8 @@ namespace DevTxt.DockApp
                 reshowLogged = true;   // один раз за запуск: если Windows прячет окно снова и снова, журнал не растёт
                 try
                 {
-                    System.IO.File.AppendAllText(System.IO.Path.Combine(store.Dir, "dock.log"), DateTime.Now.ToString("s") + " окно дока было спрятано без away — показано снова (bar=" + store.Bar
-                        + ", fullscreen=" + fullscreen + ", hidden=" + hidden + ", wpfVisible=" + IsVisible + ", appBar=" + AppBar.Registered + ", reserve=" + reserve + ")\r\n");
+                    System.IO.File.AppendAllText(System.IO.Path.Combine(store.Dir, "dock.log"), DateTime.Now.ToString("s") + " окно дока было спрятано без away — показано снова (view=" + store.View
+                        + ", fullscreen=" + fullscreen + ", hidden=" + hidden + ", wpfVisible=" + IsVisible + ", appBar=" + AppBar.Registered + ")\r\n");
                 }
                 catch { }
             }
@@ -2753,11 +2531,11 @@ namespace DevTxt.DockApp
             if (s.Kind == SlotKind.Bin) { if (!middle) OpenMenu(s); return; }   // щелчок по баку — его меню
             if (s.Kind != SlotKind.Widget || demo) return;
             // Виджеты открывают то, что на их месте открыла бы панель задач Windows
-            if (s.Widget == "volume") { if (middle) VolumeMute(); else WinKey.Chord('A'); }   // Win+A — быстрые настройки
+            if (s.Widget == "volume") { if (middle) VolumeMute(); else WinChord.Press('A'); }   // Win+A — быстрые настройки
             else if (middle) return;
-            else if (s.Widget == "battery") WinKey.Chord('A');
-            else if (s.Widget == "clock" || s.Widget == "calendar") WinKey.Chord('N');        // Win+N — уведомления и календарь
-            else if (s.Widget == "weather") WinKey.Chord('W');                                // Win+W — виджеты Windows с погодой
+            else if (s.Widget == "battery") WinChord.Press('A');
+            else if (s.Widget == "clock" || s.Widget == "calendar") WinChord.Press('N');        // Win+N — уведомления и календарь
+            else if (s.Widget == "weather") WinChord.Press('W');                                // Win+W — виджеты Windows с погодой
             else if (s.Widget == "music")
             {
                 DockItem player = media != null ? Logic.Player(items, media.App) : null;
@@ -2859,24 +2637,20 @@ namespace DevTxt.DockApp
             }
             bool online = hub != null && hub.Online;
             menu.Brand(DockSprite, "dock");
-            // Вид: пока открыта только компактная панель Windows; остальные — на доработке, их пункты неактивны
+            // Вид: только панель Windows или верхняя полоса рядом с ней (док вернётся позже — в меню его нет)
             menu.Caption("Вид");
-            foreach (string v in Store.Views)
+            foreach (string v in Store.Offered)
             {
                 string view = v;
-                menu.Item(ViewLabel(view), store.View == view, Store.IsOpen(view) ? new Action(delegate { if (store.View == view) return; store.View = view; store.Save(); SettingsChanged(); }) : null);
+                menu.Item(ViewLabel(view), store.View == view, delegate { if (store.View == view) return; store.View = view; store.Save(); SettingsChanged(); });
             }
             menu.Line();
             menu.Item("Перезапустить Проводник", false, delegate { if (!demo) RestartExplorer("из меню дока"); });
-            menu.Item("Вернуть панель задач Windows", false, delegate { if (!demo) RestoreWindows("из меню дока"); });
             if (store.View == "dock") menu.Item("Автоскрытие", store.AutoHide, delegate { ToggleAutoHide(); });
             if (store.View == "dock") menu.Item("Увеличение под курсором", store.Magnify, delegate { store.Magnify = !store.Magnify; store.Save(); SettingsChanged(); });
             if (store.View == "topbar") menu.Item("Автоскрытие полосы", store.TopBarAutoHide, delegate { store.TopBarAutoHide = !store.TopBarAutoHide; store.Save(); SettingsChanged(); });
             // С core.txt этот переключатель — на его странице «Общие» → «Запуск и обновления»; без него — здесь
             if (!online) menu.Item("Запускать вместе с Windows", Autostart.IsOn(), delegate { Autostart.Set(!Autostart.IsOn()); SettingsChanged(); });
-            // Значки трея живут в панели задач Windows: показываем её ненадолго, сама спрячется, когда курсор уйдёт.
-            // С верхней полосой они в ней самой.
-            if (TaskbarSwap.Active && !store.FullSwap) menu.Item("Значки в трее", false, delegate { TaskbarSwap.Peek(); });
             // Настройки дока живут в core.txt: открываем его на странице дока, а если его нет — предлагаем скачать
             menu.Item(online || CoreApp.Installed ? "Настройки" : "Скачать core.txt — настройки и остальные приложения", false,
                 delegate { if (!demo) OpenSettings(); });

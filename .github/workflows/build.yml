@@ -24,6 +24,75 @@ jobs:
           $v = (Get-Content version.txt -Raw).Trim()
           if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match version.txt ($v)" }
 
+      # С 0.8 dock.txt не заменяет панель задач Windows: не прячет её, не держит своё окно Shell_TrayWnd, не меняет
+      # рабочую область и состояние панели, не перехватывает клавиатуру (никаких SetWindowsHookEx вообще) и не снимает
+      # чужие окна через PrintWindow. Исключение — только уборка за 0.7.x в src\Legacy.cs (живёт до 0.9 включительно).
+      # Проверка по тексту: и по именам, и по числам, которыми их можно заменить.
+      - name: Guard against taskbar replacement
+        shell: powershell
+        run: |
+          $rules = [ordered]@{
+            'SPI_SETWORKAREA'                = 'SPI_SETWORKAREA'
+            'SystemParametersInfo with 0x2F' = 'SystemParametersInfo\w*\s*\(\s*(0x0*2F|47)\b'
+            'WH_KEYBOARD_LL'                 = 'WH_KEYBOARD_LL'
+            'SetWindowsHookEx'               = '\bSetWindowsHookEx\w*\b'
+            'ABM_SETSTATE'                   = 'ABM_SETSTATE'
+            'SHAppBarMessage with 10'        = 'SHAppBarMessage\s*\(\s*(0x0*A|10)\b'
+            'PrintWindow'                    = '\bPrintWindow\b'
+            'window class Shell_TrayWnd'     = '(lpszClassName|ClassName)\s*=\s*"Shell_TrayWnd"'
+          }
+          $bad = @()
+          foreach ($f in Get-ChildItem src\*.cs | Where-Object { $_.Name -ne 'Legacy.cs' }) {
+            $text = Get-Content $f.FullName -Raw -Encoding UTF8
+            foreach ($name in $rules.Keys) { if ($text -match $rules[$name]) { $bad += "$($f.Name): $name" } }
+            # Own Shell_TrayWnd window: the file registers a window class or creates a window and names that class
+            if ($text -match '\b(RegisterClass\w*|CreateWindowEx\w*)\s*\(' -and $text -match '"Shell_TrayWnd"') { $bad += "$($f.Name): window class Shell_TrayWnd" }
+            # Hiding the taskbar: the file knows its window (class name or ShellWindows.Tray) and hides windows
+            $knowsTray = $text -match 'Shell_(Secondary)?TrayWnd|ShellWindows\.Tray\s*\('
+            $hides = $text -match 'ShowWindow\w*\s*\([^;]*?,\s*(0|SW_HIDE)\s*\)' -or $text -match '\bSW_HIDE\b|\bSWP_HIDEWINDOW\b'
+            if ($knowsTray -and $hides) { $bad += "$($f.Name): hides a window and knows the Windows taskbar" }
+          }
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Host $_ }
+            throw 'dock.txt must not replace the Windows taskbar: these calls are allowed only in src\Legacy.cs'
+          }
+
+      # TabletPostureTaskbar пишет только Store.SetTaskbar (Model.cs) — по смене настройки в core.txt (Apply «taskbar»)
+      # или по ответу «Включить» в вопросе (DockWindow.AskConsent). При запуске, TaskbarCreated и SettingsChanged — никогда.
+      # Имя значения строкой есть только в Taskbar.cs: запись в реестр в обход TaskbarMode тоже видна.
+      - name: Guard the Windows taskbar value
+        shell: powershell
+        run: |
+          $bad = @()
+          foreach ($f in Get-ChildItem src\*.cs | Where-Object { $_.Name -ne 'Program.cs' }) {
+            $text = Get-Content $f.FullName -Raw -Encoding UTF8
+            # The write itself only inside Store.SetTaskbar
+            $writes = [regex]::Matches($text, 'TaskbarMode\.Write\s*\(').Count
+            if ($writes -gt 0) {
+              $inside = 0
+              if ($f.Name -eq 'Model.cs') {
+                $body = [regex]::Match($text, '(?s)public string SetTaskbar\(bool compact, string why\)\s*\{.*?\n        \}')
+                if ($body.Success) { $inside = [regex]::Matches($body.Value, 'TaskbarMode\.Write\s*\(').Count }
+              }
+              if ($writes -ne $inside) { $bad += "$($f.Name): TaskbarMode.Write outside Store.SetTaskbar" }
+            }
+            # The reason is only a setting change (Model.cs, Apply) or the consent button (DockWindow.cs)
+            foreach ($m in [regex]::Matches($text, 'SetTaskbar\s*\(([^)]*)\)')) {
+              $a = $m.Groups[1].Value
+              if ($f.Name -eq 'Model.cs' -and $a -match '^\s*bool compact, string why\s*$') { continue }
+              $ok = ($f.Name -eq 'Model.cs' -and $a -match ',\s*TaskbarRules\.BySetting\s*$') -or ($f.Name -eq 'DockWindow.cs' -and $a -match '^\s*true,\s*TaskbarRules\.ByConsent\s*$')
+              if (-not $ok) { $bad += "$($f.Name): SetTaskbar($a)" }
+            }
+            # The taskbar key comes only from core.txt (settings.set: DockHub passes the key as is)
+            if ($text -match 'Apply\s*\(\s*("taskbar"|(Store\.)?TaskbarKey\b)') { $bad += "$($f.Name): Apply of the taskbar key" }
+            # The value name as a string only in Taskbar.cs (TaskbarMode): a direct registry write elsewhere is caught too
+            if ($f.Name -ne 'Taskbar.cs' -and $text -match '"TabletPosture') { $bad += "$($f.Name): the TabletPostureTaskbar value name outside Taskbar.cs" }
+          }
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Host $_ }
+            throw 'TabletPostureTaskbar is written only by Store.SetTaskbar for a setting change or the consent button'
+          }
+
       - name: Build
         shell: powershell
         run: .\build.ps1
@@ -34,6 +103,31 @@ jobs:
           $p = Start-Process .\Dock.exe -ArgumentList '--selftest' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
 
+      # Связь с хабом (tools/hubtest.js): образцовый хаб из kit.txt на порту 48971, выдуманные kapsula.txt, metla.txt
+      # и core.txt и док без окна (--headless --testhook, настройки во временной папке). Реестр и Проводник проверка
+      # только читает. kit.txt ложится в папку kit — уже после проверок выше, а они смотрят только src\*.cs.
+      # kit.txt — на проверенном коммите: новый хаб в kit.txt не роняет сборку и выпуск дока, а повторная сборка тега
+      # проверяется тем же хабом. Коммит поднимают вручную, когда hubtest прошёл с новым kit.txt. Ключ сборки в папку
+      # kit не пишется: там выполняется код из другого репозитория (hub.js).
+      - name: Check out kit.txt
+        uses: actions/checkout@v5
+        with:
+          repository: cxxperman/kit.txt
+          ref: 3813a3012d3be673aadee2a3b05ed3b2c8390d95
+          path: kit
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Hub test
+        shell: powershell
+        run: |
+          node tools/hubtest.js kit Dock.exe
+          if ($LASTEXITCODE -ne 0) { throw "Hub test failed with exit code $LASTEXITCODE" }
+
       - name: Create release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: powershell
@@ -42,7 +136,7 @@ jobs:
         run: |
           $hash = (Get-FileHash Dock.exe -Algorithm SHA256).Hash.ToLower()
           Set-Content Dock.exe.sha256 $hash -Encoding ascii -NoNewline
-          gh release create "${{ github.ref_name }}" Dock.exe Dock.exe.sha256 --title "dock.txt ${{ github.ref_name }}" --generate-notes --prerelease
+          gh release create "${{ github.ref_name }}" Dock.exe Dock.exe.sha256 --title "dock.txt ${{ github.ref_name }}" --generate-notes
 
   # Выпуск создаёт робот GitHub, а его события другие workflow не запускают,
   # поэтому пост в Telegram-канале обновляется отсюда.

@@ -33,6 +33,8 @@ namespace DevTxt.DockApp
     static class PreviewRules
     {
         public const int MaxWindows = 5, OpenMs = 400, CloseMs = 200;
+        // Несут файлы и задержались над карточкой столько мс — её окно выходит вперёд, как у Windows
+        public const int DragHoverMs = 500;
         public const double ThumbW = 200, ThumbMaxH = 132, ThumbMinW = 104, ThumbMinH = 72, DefaultAspect = 1.6;
 
         // Сколько места дать картинке окна: около 200 в ширину с пропорциями окна; высокое окно — уже, чтобы не было выше остальных
@@ -94,11 +96,11 @@ namespace DevTxt.DockApp
         // Плашка панели: тёмная у дока; у верхней полосы в светлой теме (общие кисти Ui тогда светлые) — светлая
         public static Color Back { get { return Ui.Light ? Tokens.Light.Tooltip : Tokens.Dark.Tooltip; } }
 
-        // Несут файлы и задержались над карточкой (TopBarRules.DragHoverMs) — её окно выходит вперёд, как у Windows
+        // Несут файлы и задержались над карточкой (DragHoverMs) — её окно выходит вперёд, как у Windows
         static void DragDwell(Border box, IntPtr hwnd, Func<Action<IntPtr>> pick)
         {
             box.AllowDrop = true;
-            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(TopBarRules.DragHoverMs) };
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PreviewRules.DragHoverMs) };
             timer.Tick += delegate { timer.Stop(); Action<IntPtr> p = pick(); if (p != null) p(hwnd); };
             box.DragEnter += delegate(object s, DragEventArgs e) { e.Handled = true; e.Effects = DragDropEffects.None; box.Background = Ui.Fill; if (!timer.IsEnabled) timer.Start(); };
             box.DragOver += delegate(object s, DragEventArgs e) { e.Handled = true; e.Effects = DragDropEffects.None; };

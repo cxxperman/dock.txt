@@ -9,6 +9,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -31,6 +32,9 @@ namespace DevTxt.DockApp
         public double W, H, Scale = 2;
         public int Ms;
         public Action<long> Step;
+        // Что было в кадре — строкой в timeline.csv рядом с кадрами (ProbeHead — шапка); null — без файла
+        public Func<long, string> Probe;
+        public string ProbeHead;
         public readonly RecPointer Pointer = new RecPointer();
         readonly List<KeyValuePair<long, Action>> events = new List<KeyValuePair<long, Action>>();
         int fired;
@@ -114,6 +118,7 @@ namespace DevTxt.DockApp
     {
         public static readonly string[] Scenes = { "hero", "bin", "menu", "topbar", "attention" };
         public const int FrameMs = 40;   // 25 кадров в секунду
+        const long Lead = 8;             // половина кадра экрана 60 Гц
 
         // Имя сцены из --scene: без него — hero; незнакомое — null
         public static string SceneName(string name)
@@ -196,12 +201,15 @@ namespace DevTxt.DockApp
 
             var clock = Stopwatch.StartNew();
             long start = -1;
+            var probe = new List<string>();
+            if (s.Probe != null) probe.Add("frame;" + s.ProbeHead);
             EventHandler frame = null;
             Action finish = delegate
             {
                 CompositionTarget.Rendering -= frame;
                 queue.CompleteAdding();
                 foreach (Thread th in workers) th.Join();
+                if (s.Probe != null) { try { File.WriteAllLines(System.IO.Path.Combine(folder, "timeline.csv"), probe.ToArray()); } catch (Exception e) { failure = e; } }
                 result = failure == null ? 0 : 1;
                 if (failure != null) Console.Error.WriteLine(failure);
                 try { host.Close(); } catch { }
@@ -212,7 +220,9 @@ namespace DevTxt.DockApp
                 if (start < 0) start = clock.ElapsedMilliseconds;
                 long t = clock.ElapsedMilliseconds - start;
                 s.Run(t);
-                int due = Math.Min(total, (int)(t / FrameMs) + 1);
+                // Кадр N стоит в t = (N − 1) · 40 мс; снимается в ближайший к этому мгновению кадр экрана (до 8 мс раньше
+                // или позже при 60 Гц), а не в первый после него — так шаг между кадрами ровнее (меньше «дрожи» в GIF)
+                int due = Math.Min(total, (int)((t + Lead) / FrameMs) + 1);
                 if (due <= written) return;
                 s.Root.UpdateLayout();
                 rtb.Clear();
@@ -221,6 +231,7 @@ namespace DevTxt.DockApp
                 rtb.CopyPixels(px, pw * 4, 0);
                 var numbers = new int[due - written];
                 for (int i = 0; i < numbers.Length; i++) numbers[i] = written + 1 + i;
+                if (s.Probe != null) { string line = s.Probe(t); foreach (int n in numbers) probe.Add(n.ToString("0000", CultureInfo.InvariantCulture) + ";" + line); }
                 written = due;
                 queue.Add(new KeyValuePair<byte[], int[]>(px, numbers));
                 if (written >= total) finish();
@@ -528,122 +539,101 @@ namespace DevTxt.DockApp
     // ───────── Сцена верхней полосы ─────────
     partial class TopBarView
     {
-        // Верхняя полоса с выдуманными данными, как у --topbar --shot: щелчок по кнопке семьи — меню core.txt; курсор
-        // ведут вправо вдоль значков — меню переходит на кнопку «…» с остальными программами без щелчка (как в строке
-        // меню Mac; переход наведением бывает только между кнопками полосы, не значками программ)
+        public static bool SceneLight;   // --theme light
+
+        // Верхняя полоса 0.8 с выдуманными данными, 6,4 с, кадр 1440 точек ×2 (как BarStage у --shot --topbar):
+        // 0–0,33 с — полоса выезжает сверху (как окно полосы при включении); до 0,7 — покой; 0,7 — курсор на «Браузер»,
+        // наведение; 1,1 — нажатие, меню программы с разделом aura.txt; 2,2 — курсор на «Окно», меню переходит (новое
+        // проявляется поверх гаснущего, пустых кадров нет); 3,2 — щелчок мимо, меню гаснет; 3,35 — в корзине появилось:
+        // точка выскакивает; 3,7 — остров 212 → 264, вырез идёт следом (на 50 мс позже: kapsula.island приходит после
+        // того, как остров начал движение); 4,6 — остров раскрывается вниз до 360 × 120 (вырез не меняется); 5,4 —
+        // остров возвращается; 5,8 — впереди другая программа: «Браузер» → «Проводник» (подпись сменяется, Motion.Swap).
+        // Остров — заглушка (IslandStub). Курсор указывает в правую часть пилюли ниже строки — подпись видна. В
+        // timeline.csv рядом с кадрами — что было в кадре: заливки пилюль, меню, вырез и остров в точках кадра — по ним
+        // проверяются сроки движения, то, что под полосой всегда есть меню (cover) и что вырез всегда под островом.
         internal static RecScene Record()
         {
-            const double w = 1000, scale = 2;
-            BarTheme.Set(false);
-            BarTheme.Attach(true);
-            BarAccent.Brush.Color = BarAccent.Fallback;
-            var view = new TopBarView(TopBarRules.Pixel(scale), DemoFace);
-            view.Root.Width = w;
-            BarExtras extras = DemoExtras();
-            view.SetExtras(extras);
-            var state = new TopBarState
-            {
-                HasVolume = true, Volume = 0.4, NetUp = true, Wireless = true, Battery = BatteryInfo.From(0, 0, 82),
-                Island = TopBarRules.Island(HubLink.Msg("width", 220, "expanded", false), TopBarRules.IslandDefault), Now = new DateTime(2026, 11, 27, 12, 40, 0)
-            };
-            view.Apply(state);
-            view.SetApps(Demo(6), false);
-            view.SetTray(DemoTray(), 3);
+            const double scale = 2;
+            var st = new BarStage(SceneLight, scale, true);
+            double tallest = Math.Max(st.Measure("app"), st.Measure("window"));
+            st.Cached = true;   // меню — готовой картинкой: кадр не ждёт программной тени
+            st.Warm("app");
+            st.Warm("window");
+            double h = Math.Ceiling(Math.Max(TopBarRules.HeightDip + BarFlyout.Gap + tallest + 28, IslandStub.OpenH + 40));
+            st.Lay(h);
+            var sc = new RecScene { Ms = 6400, W = BarStage.W, H = h, Scale = scale, Root = st.Root };
 
-            var bar = new Grid { Width = w, Height = TopBarRules.HeightDip, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left, ClipToBounds = true };
-            bar.Children.Add(view.Root);
-            TextElement.SetFontFamily(bar, Ui.TextFont);
-            bar.Measure(new Size(w, TopBarRules.HeightDip));
-            bar.Arrange(new Rect(0, 0, w, TopBarRules.HeightDip));
-            bar.UpdateLayout();
-            view.Layout();
-            bar.UpdateLayout();
-            bar.Children.Add(ShotIsland(w, view.NotchWidth, view.NotchCenter, false));
+            // Корзина сначала пуста — точка появится в 3,35 с
+            BarExtras empty = TopBarView.DemoExtras();
+            empty.BinData = BinInfo.From(HubLink.Msg("count", 0, "bytes", 0L));
+            st.View.SetExtras(empty);
 
-            // Меню семьи и панель «…» — те же, что по щелчку; место под самое высокое из них — заранее
-            var familyMenu = new PopMenu();
-            TopBarMenus.Family(familyMenu, TopBarRules.CoreRows(true, true), null, null);
-            FrameworkElement family = Take(familyMenu);
-            FrameworkElement more = BarFlyout.Box(view.OverflowPanel(view.Hidden));
-            family.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            more.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            double tallest = 0;
-            foreach (FrameworkElement b in new[] { family, more }) tallest = Math.Max(tallest, b.DesiredSize.Height - b.Margin.Top - b.Margin.Bottom);
-            double h = TopBarRules.HeightDip + BarFlyout.Gap + tallest + 28;
-
-            // Под полосой и под ней самой — те же выдуманные обои, что под доком (DemoLook), во весь кадр
-            var root = new Grid { Width = w, Height = h, ClipToBounds = true };
-            root.Children.Add(DemoLook.Wallpaper());
-            root.Children.Add(bar);
-            var under = new Grid { Margin = new Thickness(0, TopBarRules.HeightDip, 0, 0), ClipToBounds = true };
-            root.Children.Add(under);
-            var sc = new RecScene { Ms = 5200, W = w, H = h, Scale = scale, Root = root };
-
-            Func<Border, Rect> boundsOf = delegate(Border e) { return new Rect(e.TranslatePoint(new Point(0, 0), bar), new Size(e.ActualWidth, e.ActualHeight)); };
-            Rect fam = boundsOf(view.Family), dots = boundsOf(view.AppsMore);
-            double cy = TopBarRules.HeightDip / 2;
-            // Открыть под кнопкой: как ShowMenu / ShowFlyout — Fluent.Enter, при переходе — без выезда и роста
-            Action<FrameworkElement, Rect, bool> open = delegate(FrameworkElement box, Rect anchor, bool swap)
-            {
-                Thickness m = box.Margin;
-                double visW = box.DesiredSize.Width - m.Left - m.Right;
-                double x = Math.Max(4, Math.Min(w - visW - 4, anchor.X));
-                box.HorizontalAlignment = HorizontalAlignment.Left;
-                box.VerticalAlignment = VerticalAlignment.Top;
-                box.Margin = new Thickness(x, BarFlyout.Gap, 0, 0);
-                under.Children.Clear();   // прежнее меню при переходе уходит сразу (ClosePopup(true))
-                under.Children.Add(box);
-                Fluent.Enter(box, Fluent.Origin(anchor.X + anchor.Width / 2, x, visW), swap);
-            };
-
-            double[] path = { 0, fam.Right + 160, cy + 70, 800, fam.X + fam.Width / 2, cy, 2100, fam.X + fam.Width / 2, cy, 3300, dots.X + dots.Width / 2, cy, 5200, dots.X + dots.Width / 2 + 6, cy + 40 };
-            Border hot = null;          // кнопка под курсором
-            AppCell hotCell = null;     // значок под курсором
-            bool familyOpen = false, swapped = false;
+            Rect app = st.View.Bounds(st.View.App), win = st.View.Bounds(st.View.Window);
+            double cy = TopBarRules.HeightDip - 7;   // кончик курсора — ниже строки подписи, в пилюле
+            Point rest = new Point(520, 230), aside = new Point(930, 250);
+            double ax = app.Right - 12, wx = win.Right - 12;
+            double[] path = { 0, rest.X, rest.Y, 200, rest.X, rest.Y, 700, ax, cy, 1800, ax, cy, 2200, wx, cy, 2650, wx, cy, 3100, aside.X, aside.Y, 6400, aside.X, aside.Y };
+            Point at = rest;
             sc.Step = delegate(long t)
             {
-                Point p = Recorder.Track(t, path);
-                if (t > 3300) p = Recorder.Track(t, 3300, dots.X + dots.Width / 2, cy, 4000, dots.X + dots.Width / 2 + 10, cy + 60, 5200, dots.X + dots.Width / 2 + 10, cy + 60);
-                sc.Pointer.Move(p);
-                bool onBar = p.Y >= 0 && p.Y < TopBarRules.HeightDip;
-                // Наведение: подсветка кнопки (Button.MouseEnter) и значка (AppCell.Hover)
-                Border b = !onBar ? null : fam.Contains(p) ? view.Family : dots.Contains(p) ? view.AppsMore : null;
-                if (b != hot)
-                {
-                    if (hot != null && hot != view.open) Glow(hot, false);
-                    hot = b;
-                    if (hot != null) Glow(hot, true);
-                    // Открыто меню семьи, курсор пришёл на «…» — переход наведением (Hovered → Pressed)
-                    if (hot == view.AppsMore && familyOpen && !swapped && TopBarRules.HoverSwitch("family", "apps"))
-                    {
-                        swapped = true;
-                        view.Opened(view.AppsMore);
-                        open(more, dots, true);
-                    }
-                }
-                AppCell c = null;
-                if (onBar)
-                    foreach (UIElement e in view.appsRow.Children)
-                    {
-                        var cell = e as Border;
-                        if (cell == null || !(cell.Tag is AppCell) || cell.Visibility != Visibility.Visible) continue;
-                        if (boundsOf(cell).Contains(p)) c = (AppCell)cell.Tag;
-                    }
-                if (c != hotCell)
-                {
-                    if (hotCell != null) { hotCell.Hover = false; hotCell.Shade(); }
-                    hotCell = c;
-                    if (hotCell != null) { hotCell.Hover = true; hotCell.Shade(); }
-                }
+                at = Recorder.Track(t, path);
+                sc.Pointer.Move(at);
+                st.View.PointerAt(at);   // наведение и переход меню — теми же Enter / Hovered, что у мыши
+                st.Tick();               // пружины выреза и острова — к этому кадру
             };
-            sc.At(1000, delegate { sc.Pointer.Press(true); });
-            sc.At(1110, delegate
+            sc.At(0, delegate { st.SlideIn(); });
+            sc.At(1100, delegate { sc.Pointer.Press(true); st.View.PointerDown(at); });
+            sc.At(1200, delegate { sc.Pointer.Press(false); st.View.PointerUp(at); });
+            sc.At(3200, delegate
             {
-                sc.Pointer.Press(false);
-                familyOpen = true;
-                view.Opened(view.Family);
-                open(family, fam, false);
+                sc.Pointer.Press(true);
+                if (!st.View.PointerDown(at) && !st.BoxBounds.Contains(at)) st.Close();   // щелчок мимо полосы и меню
             });
+            sc.At(3300, delegate { sc.Pointer.Press(false); st.View.PointerUp(at); });
+            sc.At(3350, delegate { st.View.SetExtras(st.Extras); });
+            // Остров: сначала двигается сам остров, через 50 мс приходит kapsula.island → ширина выреза (раскрытый остров
+            // вырез не меняет — TopBarRules.Island)
+            Action<double, bool> cutout = delegate(double width, bool expanded)
+            {
+                st.View.SetIsland(TopBarRules.Island(HubLink.Msg("width", width, "expanded", expanded), st.View.NotchWidth), true);
+            };
+            sc.At(3700, delegate { st.Island.To(264, TopBarRules.HeightDip, true); });
+            sc.At(3750, delegate { cutout(264, false); });
+            sc.At(4600, delegate { st.Island.To(IslandStub.OpenW, IslandStub.OpenH, true); });
+            sc.At(4650, delegate { cutout(IslandStub.OpenW, true); });
+            sc.At(5400, delegate { st.Island.To(264, TopBarRules.HeightDip, true); });
+            sc.At(5450, delegate { cutout(264, false); });
+            sc.At(5800, delegate { st.View.SetApp(TopBarView.DemoDesktop, TopBarView.DemoIcon(TopBarView.DemoDesktop, scale)); });
+
+            // Что было в кадре: t; заливки пилюль «Браузер» и «Окно»; меню (какое, прозрачность, сдвиг, масштаб); гаснущее;
+            // вырез и остров в точках кадра; вырез под островом
+            sc.ProbeHead = "t;app;window;menu;opacity;dy;scale;leaving;cover;cutL;cutR;cutB;islandL;islandR;islandB;inside;slide;name";
+            sc.Probe = delegate(long t)
+            {
+                var inv = CultureInfo.InvariantCulture;
+                FrameworkElement b = st.Box, l = st.Leaving;
+                double o = b != null ? b.Opacity : -1, dy = 0, s = 1;
+                var g = b != null ? b.RenderTransform as TransformGroup : null;
+                if (g != null)
+                    foreach (Transform x in g.Children)
+                    {
+                        var sx = x as ScaleTransform; var tx = x as TranslateTransform;
+                        if (sx != null) s = sx.ScaleX;
+                        if (tx != null) dy = tx.Y;
+                    }
+                PxRect c = st.View.CutoutPx;
+                Rect i = st.Island.Bounds;
+                double il = i.Left * scale, ir = i.Right * scale, ib = i.Bottom * scale;
+                bool inside = c.Width <= 0 || (c.L >= il - 0.01 && c.R <= ir + 0.01 && c.B <= ib + 0.01);
+                return string.Join(";", new string[]
+                {
+                    t.ToString(inv), st.View.FillOf(st.View.App).ToString("0.0000", inv), st.View.FillOf(st.View.Window).ToString("0.0000", inv),
+                    st.BoxWhat ?? "-", o.ToString("0.000", inv), dy.ToString("0.00", inv), s.ToString("0.0000", inv), (l != null ? l.Opacity : -1).ToString("0.000", inv),
+                    Math.Max(Math.Max(o, 0), l != null ? l.Opacity : 0).ToString("0.000", inv),
+                    c.L.ToString(inv), c.R.ToString(inv), c.B.ToString(inv), il.ToString("0.0", inv), ir.ToString("0.0", inv), ib.ToString("0.0", inv), inside ? "1" : "0",
+                    st.View.Slide.Y.ToString("0.00", inv), st.View.AppText
+                });
+            };
             return sc;
         }
     }

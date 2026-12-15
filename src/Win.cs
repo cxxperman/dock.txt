@@ -248,17 +248,8 @@ namespace DevTxt.DockApp
                     if (host)
                     {
                         // Приложение из Магазина: окно держит общая программа-рамка, а само приложение — в дочернем окне
-                        string inner = null;
-                        uint innerPid = 0;
-                        EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr l2)
-                        {
-                            uint cp;
-                            GetWindowThreadProcessId(child, out cp);
-                            if (cp == pid) return true;
-                            inner = PathOf(cp);
-                            innerPid = cp;
-                            return inner == null;
-                        }, IntPtr.Zero);
+                        uint innerPid;
+                        string inner = Inner(hwnd, pid, out innerPid);
                         if (inner != null) { w.Path = inner; w.App = Packaged.OfProcess(innerPid) ?? Packaged.OfWindow(hwnd); }
                         else
                         {
@@ -286,6 +277,25 @@ namespace DevTxt.DockApp
             return list;
         }
 
+        // Приложение внутри рамки Магазина (ApplicationFrameWindow процесса pid): первое дочернее окно другого процесса,
+        // чей файл можно прочитать. null — приложения внутри нет (рамка свёрнута) или его не узнать.
+        static string Inner(IntPtr frame, uint pid, out uint innerPid)
+        {
+            string inner = null;
+            uint found = 0;
+            EnumChildWindows(frame, delegate(IntPtr child, IntPtr l2)
+            {
+                uint cp;
+                GetWindowThreadProcessId(child, out cp);
+                if (cp == pid) return true;
+                inner = PathOf(cp);
+                found = cp;
+                return inner == null;
+            }, IntPtr.Zero);
+            innerPid = inner != null ? found : 0;
+            return inner;
+        }
+
         public static void Activate(IntPtr hwnd)
         {
             if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
@@ -302,6 +312,115 @@ namespace DevTxt.DockApp
 
         // То же, что крестик в заголовке: программа сама решает, спрашивать ли о несохранённом
         public static void Close(IntPtr hwnd) { PostMessage(hwnd, WM_SYSCOMMAND, new IntPtr(SC_CLOSE), IntPtr.Zero); }
+
+        // ───────── Для верхней полосы: программа и окно впереди, меню «Окно» ─────────
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+        const int SW_MAXIMIZE = 3;
+
+        public static bool Maximized(IntPtr hwnd) { try { return hwnd != IntPtr.Zero && IsZoomed(hwnd); } catch { return false; } }
+        public static void Maximize(IntPtr hwnd) { ShowWindowAsync(hwnd, SW_MAXIMIZE); }
+        public static void Restore(IntPtr hwnd) { ShowWindowAsync(hwnd, SW_RESTORE); }
+
+        // Вывести окно вперёд (без разворачивания свёрнутого — для этого Activate)
+        public static bool Focus(IntPtr hwnd) { try { return hwnd != IntPtr.Zero && SetForegroundWindow(hwnd); } catch { return false; } }
+
+        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+
+        // Кому отдать фокус, когда его некуда вернуть: верхнее окно панели задач — не своё и не свёрнутое (так выбирает
+        // и сама Windows, когда окно впереди закрыли); таких нет — рабочий стол. Только чтение списка окон: чужим окнам
+        // ничего не посылается.
+        public static IntPtr NextApp()
+        {
+            IntPtr found = IntPtr.Zero;
+            try
+            {
+                EnumWindows(delegate(IntPtr hwnd, IntPtr l)
+                {
+                    try
+                    {
+                        uint pid;
+                        GetWindowThreadProcessId(hwnd, out pid);
+                        if (pid == self || IsIconic(hwnd) || !OnTaskbar(hwnd)) return true;
+                        found = hwnd;
+                        return false;
+                    }
+                    catch { return true; }
+                }, IntPtr.Zero);
+            }
+            catch { }
+            if (found == IntPtr.Zero) try { found = GetShellWindow(); } catch { }
+            return found;
+        }
+
+        // Класс окна, его процесс и файл программы этого процесса; не узнать — пусто, 0, null
+        public static string ClassOf(IntPtr hwnd) { try { return hwnd == IntPtr.Zero ? "" : Class(hwnd); } catch { return ""; } }
+
+        public static uint ProcessOf(IntPtr hwnd)
+        {
+            uint pid = 0;
+            try { if (hwnd != IntPtr.Zero) GetWindowThreadProcessId(hwnd, out pid); } catch { }
+            return pid;
+        }
+
+        public static string ExeOf(uint pid) { try { return pid == 0 ? null : PathOf(pid); } catch { return null; } }
+
+        public static uint Self { get { return self; } }
+
+        public static bool WindowRect(IntPtr hwnd, out PxRect r)
+        {
+            r = new PxRect();
+            RECT w;
+            try { if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out w)) return false; } catch { return false; }
+            r = new PxRect(w.L, w.T, w.R, w.B);
+            return true;
+        }
+
+        public static long ExStyle(IntPtr hwnd) { try { return GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64(); } catch { return 0; } }
+
+        // Окно — рамка приложения из Магазина (ApplicationFrameWindow): приложение внутри неё, его процесс и файл.
+        // false — окно не рамка; true с pid 0 — рамка, а приложения в ней нет (свёрнута) или его не узнать.
+        public static bool FrameApp(IntPtr hwnd, out uint pid, out string path)
+        {
+            pid = 0;
+            path = null;
+            try
+            {
+                if (hwnd == IntPtr.Zero || Class(hwnd) != "ApplicationFrameWindow") return false;
+                uint host;
+                GetWindowThreadProcessId(hwnd, out host);
+                path = Inner(hwnd, host, out pid);
+                return true;
+            }
+            catch { pid = 0; path = null; return true; }
+        }
+
+        // Корневой владелец окна (у диалога — окно, которому он принадлежит); 0 — не узнать
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+        public static IntPtr RootOwner(IntPtr hwnd) { try { return hwnd == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hwnd, 3); } catch { return IntPtr.Zero; } }   // GA_ROOTOWNER
+
+        // Настоящий масштаб главного монитора сейчас. Док понимает масштаб только «системный» — каким он был при запуске
+        // (WPF без манифеста PerMonitorV2): GetDpiForMonitor в таком процессе отвечает системным, поэтому на время вопроса
+        // поток просит у Windows масштаб по мониторам (SetThreadDpiAwarenessContext, Windows 10 1607+). 0 — не узнать.
+        [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+
+        public static uint PrimaryDpiNow()
+        {
+            IntPtr was = IntPtr.Zero;
+            try
+            {
+                was = SetThreadDpiAwarenessContext(new IntPtr(-4));   // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                IntPtr mon = MonitorFromPoint(new POINT(), MONITOR_DEFAULTTOPRIMARY);
+                uint x, y;
+                return mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out x, out y) == 0 ? x : 0;   // MDT_EFFECTIVE_DPI
+            }
+            catch { return 0; }
+            finally { if (was != IntPtr.Zero) try { SetThreadDpiAwarenessContext(was); } catch { } }
+        }
+
+        // Масштаб, с которым док запущен (системный), в DPI
+        public static uint SystemDpi() { try { return GetDpiForSystem(); } catch { return 0; } }
     }
 
     static class Shell

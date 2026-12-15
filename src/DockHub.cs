@@ -3,10 +3,10 @@
 // принимает оттуда изменения настроек, кнопку «Перезапустить Проводник» (settings.run) и общий вид: «Меньше движения» для всех приложений разом.
 // От kapsula.txt через хаб приходят музыка, погода, календарь и счётчики непрочитанного; ей же уходят кнопки музыки.
 // От metla.txt — что лежит в корзине (metla.bin); ей — пункты меню бака (bin.open, show с page bin, scan, startup).
-// Верхней полосе (TopBar.cs): от kapsula.txt — где остров (kapsula.island), от наших приложений — свои пункты меню
-// (<app>.menu); им — menu.run с ключом пункта.
+// Верхней полосе (TopBar.cs): от kapsula.txt — где остров (kapsula.island).
 // Семья (Family.cs): от core.txt — core.family («Не беспокоить», игра на весь экран), ему — пункты дока для общего
-// трея (dock.tray, команда tray.run) и горячие клавиши (dock.keys).
+// трея (dock.tray, команда tray.run) и его горячая клавиша (dock.keys): Ctrl+Alt+F2 — верхняя полоса с клавиатуры.
+// Кнопка Windows и Alt+Tab остаются у Windows и модов Windhawk (core.txt).
 // core.txt может быть не запущен — это нормально: док работает сам по себе, а HubLink тихо пробует снова.
 // Протокол описан в kit.txt (hub/PROTOCOL.md); HubLink.cs и Family.cs скопированы оттуда как есть.
 using System;
@@ -39,10 +39,7 @@ namespace DevTxt.DockApp
             this.window = window;
             this.store = store;
             link = new HubLink("dock", "Dock", Program.VersionText, TestPort > 0 ? TestPort : HubLink.DefaultPort);
-            // Для верхней полосы ещё kapsula.island и <app>.menu наших приложений (TopBarRules.Topics)
-            var topics = new List<string> { "hub.theme", "kapsula.media", "kapsula.weather", "kapsula.calendar", "kapsula.unread", "metla.bin" };
-            topics.AddRange(TopBarRules.Topics());
-            link.Topics = topics.ToArray();
+            link.Topics = Topics();
             link.Commands = TestHook ? new string[] { "settings.set", "settings.run", "test.act", "test.state", "test.shell", "test.quit" } : new string[] { "settings.set", "settings.run" };
             link.OnCommand = Command;
             link.OnState = delegate(string topic, object data, string from)
@@ -54,7 +51,10 @@ namespace DevTxt.DockApp
                     bool on = theme != null && theme.TryGetValue("reducedMotion", out reduced) && reduced is bool && (bool)reduced;
                     window.Dispatcher.BeginInvoke(new Action(delegate { Ui.ForceReducedMotion = on; }));
                 }
-                else if (topic != null && (topic.StartsWith("kapsula.") || topic == "metla.bin" || topic.EndsWith(".menu")))
+                // Разделы приложений для меню программы на полосе (<app>.menu) — раньше общих тем kapsula.*: kapsula.menu тоже раздел
+                else if (topic != null && topic.EndsWith(".menu"))
+                    window.Dispatcher.BeginInvoke(new Action(delegate { window.HubMenu(topic, data); }));
+                else if (topic != null && (topic.StartsWith("kapsula.") || topic == "metla.bin"))
                     window.Dispatcher.BeginInvoke(new Action(delegate { window.HubState(topic, data); }));
             };
             // Хаб пропал — он уже не скажет, что состояний Kapsula больше нет
@@ -63,6 +63,15 @@ namespace DevTxt.DockApp
             // Changed приходит в потоке хаба, а решает окно — в своём.
             family = new Family(link, "dock", delegate { window.Dispatcher.BeginInvoke(new Action(delegate { window.Quit(); })); });   // «Закрыть» в трее core.txt
             family.Changed = delegate { window.Dispatcher.BeginInvoke(new Action(delegate { window.FamilyChanged(); })); };
+        }
+
+        // Темы дока и, для верхней полосы, её темы по §11 (TopBarRules.Topics: остров, погода, календарь, корзина, семья,
+        // программы, разделы <app>.menu); общие с доком не повторяются — хаб получает каждую тему один раз
+        internal static string[] Topics()
+        {
+            var topics = new List<string> { "hub.theme", "kapsula.media", "kapsula.weather", "kapsula.calendar", "kapsula.unread", "metla.bin" };
+            foreach (string t in TopBarRules.Topics()) if (!topics.Contains(t)) topics.Add(t);
+            return topics.ToArray();
         }
 
         public bool Online { get { return link.Online; } }
@@ -86,15 +95,21 @@ namespace DevTxt.DockApp
         // Просим core.txt показать окно — сразу на странице дока: настройки дока живут там
         public void ShowCore() { link.Command("core", "show", HubLink.Msg("page", FamilyRules.CorePage)); }
 
-        // Пункты дока в общем трее core.txt и его горячие клавиши — по нынешним настройкам. Зовётся из потока окна
-        // при каждой смене настроек; одно и то же второй раз в хаб не уходит (это проверяет Family).
-        // При компактной панели Windows и с верхней полосой дока не видно — «Автоскрытие» в трее недоступно.
+        // Пункты дока в общем трее core.txt. Зовётся из потока окна при каждой смене настроек и когда полоса взяла или
+        // отдала свою горячую клавишу; одно и то же второй раз в хаб не уходит (это проверяет Family). Горячая клавиша у
+        // дока одна — Ctrl+Alt+F2 верхней полосы (RegisterHotKey, не хук): включена, пока полоса на экране и сочетание
+        // правда за ней (его могла занять другая программа).
+        // «Перезапустить Проводник» не начался — core.txt получает причину, как и от кнопки на странице дока (settings.run).
         public void PublishFamily()
         {
-            family.SetTray(FamilyRules.Tray(store.AutoHide, store.LiveBar != "modern" && !store.TopBar, delegate { OnWindow(window.ToggleAutoHide); }, ShowCore,
-                delegate { OnWindow(delegate { window.RestartExplorer("из трея core.txt"); }); },
-                delegate { OnWindow(delegate { window.RestoreWindows("из трея core.txt"); }); }));
-            family.SetKeys(FamilyRules.Keys(store.ReplaceTaskbar, store.WinKey));
+            family.SetTray(FamilyRules.Tray(ShowCore, delegate
+            {
+                OnWindow(delegate { string no = window.RestartExplorer("из трея core.txt"); if (no != null) throw new Exception(no); });
+            }));
+            family.SetKeys(new List<KeyInfo>
+            {
+                new KeyInfo(TopBarRules.HotKeyId, TopBarRules.HotKeyLabel, KeyNames.Text(TopBarRules.HotKeyMods, TopBarRules.HotKeyVk), window.BarKeyOn)
+            });
         }
 
         // Пункт трея приходит в потоке хаба: выполняем его в потоке окна и отвечаем core.txt, когда всё уже сделано
@@ -205,17 +220,14 @@ namespace DevTxt.DockApp
                     }
                     if (name == "settings.run")
                     {
-                        // Кнопка на странице дока в core.txt. «Перезапустить Проводник» — всегда, без условий.
-                        // «Вернуть панель задач Windows» — док возвращает всё как было и выходит (чуть позже, после ответа).
+                        // Кнопка «Перезапустить Проводник» на странице дока в core.txt — тот же перезапуск, что везде
+                        // (ShellRestart): не начался — ответ, почему (уже идёт, был меньше минуты назад, Проводник
+                        // остановлен core.txt)
                         object run;
                         args.TryGetValue("key", out run);
-                        if (run as string == Store.RestoreKey)
-                        {
-                            if (!window.RestoreWindows("кнопкой в core.txt")) throw new Exception("Сейчас вернуть панель задач нельзя");
-                            return;
-                        }
                         if (run as string != Store.RestartKey) throw new Exception("такой кнопки нет");
-                        if (!window.RestartExplorer("кнопкой в core.txt")) throw new Exception("Проводник сейчас перезапустить нельзя");
+                        string no = window.RestartExplorer("кнопкой в core.txt");
+                        if (no != null) throw new Exception(no);
                         return;
                     }
                     try

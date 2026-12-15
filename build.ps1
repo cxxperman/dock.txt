@@ -21,6 +21,8 @@ try {
         "$fw\WPF\PresentationFramework.dll",
         "$fw\WPF\PresentationCore.dll",
         "$fw\WPF\WindowsBase.dll",
+        "$fw\WPF\UIAutomationTypes.dll",
+        "$fw\WPF\UIAutomationProvider.dll",
         "$fw\System.Xaml.dll",
         "$fw\System.dll",
         "$fw\System.Core.dll",

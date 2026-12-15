@@ -1,7 +1,7 @@
 // dock.txt. Habits.cs — док по привычкам Windows, только правила (их целиком проверяет ключ --selftest): своё место
-// внизу экрана (AppBar), появление от края при автоскрытии, Win+1…9, «просит внимания», пачки сообщений Windows
-// об окнах и файлы, брошенные на значок программы. Разговор с самой Windows — в Taskbar.cs (AppBar, WinKey), Win.cs
-// (сообщения об окнах) и DockWindow.cs.
+// внизу экрана (AppBar), появление от края при автоскрытии, «просит внимания», пачки сообщений Windows об окнах,
+// файлы, брошенные на значок программы, бережный перезапуск Проводника, сторож панели задач и вопрос про компактную
+// панель. Разговор с самой Windows — в Taskbar.cs (AppBar, ShellRestart), Win.cs (сообщения об окнах) и DockWindow.cs.
 using System;
 using System.Collections.Generic;
 
@@ -19,72 +19,16 @@ namespace DevTxt.DockApp
     }
 
     // ───────── Своё место на экране ─────────
-    // Видимый док вместо панели задач занимает у Windows полосу внизу экрана — как панель задач: развёрнутые окна
-    // и Snap кончаются над ним, а не уходят под него. Полоса — высотой с док в покое: увеличение значков под курсором
-    // и подписи над ними места не занимают, они рисуются поверх окон, как и раньше.
+    // Видимый док занимает у Windows полосу внизу экрана — как панель задач: развёрнутые окна и Snap кончаются над ним,
+    // а не уходят под него. Полоса — высотой с док в покое: увеличение значков под курсором и подписи над ними места
+    // не занимают, они рисуются поверх окон. Панель задач Windows док не прячет и места за неё не считает: где поставить
+    // полосу над ней, решает сама Windows (ABM_QUERYPOS).
     static class AppBarRules
     {
-        // Занимать ли место. live — настоящий док на экране (не снимок, не --demo, не --headless).
-        // С автоскрытием — нет: док уезжает за край и места не занимает. Регистрировать для этого «автоскрываемый» AppBar
-        // (ABM_SETAUTOHIDEBAR) нельзя: такой на нижнем краю у Windows может быть только один, и это спрятанная доком
-        // панель задач Windows (ей включено автоскрытие). Полоса нулевой высоты тоже ни к чему — её просто не регистрируем.
-        // Рядом с панелью задач Windows («dock.txt и панель Windows») место не занимаем: там док стоит над панелью, как стоял.
-        // taken — панель задач Windows уже спрятана доком (или её нет вовсе): раньше места не занимаем, иначе Windows
-        // поставит полосу над местом, которое ещё держит за собой видимая панель, и док повиснет над пустой полосой.
-        public static bool Wanted(bool live, bool replaceTaskbar, bool autoHide, bool taken) { return live && replaceTaskbar && !autoHide && taken; }
-
-        // Повторная проверка автоскрытия спрятанной панели задач: Проводник включает его не сразу (а иногда не включает
-        // вовсе) — смотрим ещё несколько раз по таймеру, не останавливая окно дока
-        public const int RecheckMs = 300, RecheckTries = 8;
-
-        // Сколько точек внизу монитора Windows всё ещё держит за спрятанной доком панелью задач. С автоскрытием — ничего
-        // (такая панель места не держит). Без него — от её верха до низа монитора, если она стоит у нижнего края этого
-        // монитора; у другого края или на другом мониторе — ничего.
-        public static int Reserved(PxRect monitor, PxRect taskbar, bool autoHide)
-        {
-            if (autoHide || taskbar.Width <= 0 || taskbar.Height <= 0 || monitor.Height <= 0) return 0;
-            if (taskbar.B < monitor.B || taskbar.T <= monitor.T + monitor.Height / 2) return 0;
-            if (taskbar.R <= monitor.L || taskbar.L >= monitor.R) return 0;
-            return Math.Max(0, Math.Min(monitor.B - taskbar.T, monitor.Height));
-        }
-
-        // То же, но не больше, чем на самом деле держат чужие полосы внизу (held, см. Held). Окно панели задач бывает
-        // выше её места: компактная панель Windows 11 (TabletPostureTaskbar = 1) в свёрнутом виде держит 24 точки, а её
-        // окно — все 72. Поверь доку окну — он встал бы над пустой полосой в 48 точек.
-        public static int Reserved(PxRect monitor, PxRect taskbar, bool autoHide, int held)
-        {
-            return Math.Min(Reserved(monitor, taskbar, autoHide), Math.Max(0, held));
-        }
-
-        // Сколько внизу монитора держат чужие полосы — по рабочей области (её Windows считает сама). Пока своя полоса
-        // занята и рабочая область кончается у её верха — то, что ниже своей полосы. Своя полоса, которая не дошла до
-        // края рабочей области (встала над пустотой), Windows в расчёт не берёт — тогда снова по рабочей области.
-        public static int Held(PxRect monitor, PxRect work, bool registered, PxRect band)
-        {
-            if (monitor.Height <= 0 || work.Height <= 0) return 0;
-            int below = work.B;
-            if (registered && band.Height > 0 && band.B <= monitor.B && work.B <= band.T + 1) below = band.B;
-            return Math.Max(0, Math.Min(monitor.B - below, monitor.Height));
-        }
-
-        // Сколько занимать самому: док стоит у самого низа монитора, поверх места спрятанной панели, а своя полоса —
-        // только на то, чего этому месту не хватает до высоты дока. Тогда рабочая область кончается ровно у верха дока.
-        public static int Missing(int height, int reserved) { return Math.Max(0, height - Math.Max(0, reserved)); }
-
-        // Что предложить Windows, когда снизу ещё держит место панель задач: полоса недостающей высоты прямо над этим местом
-        public static PxRect Ask(PxRect monitor, int height, int reserved)
-        {
-            reserved = Math.Max(0, Math.Min(reserved, monitor.Height));
-            return Propose(new PxRect(monitor.L, monitor.T, monitor.R, monitor.B - reserved), height);
-        }
-
-        // Низ дока в точках экрана. above — низ того, над чем он встал бы: своей полосы, а без неё — рабочей области.
-        // Если ниже остаётся только место спрятанной панели задач, док встаёт к самому низу монитора, а не над пустотой.
-        public static int BottomPx(PxRect monitor, int above, int reserved)
-        {
-            if (reserved > 0 && Math.Abs(above - (monitor.B - reserved)) <= 1) return monitor.B;
-            return above;
-        }
+        // Занимать ли место. live — настоящий док на экране (не снимок, не --demo, не --headless); dock — выбран вид
+        // «Док» (в 0.8 его нет: внизу только родная панель Windows). С автоскрытием — нет: док уезжает за край и места
+        // не занимает.
+        public static bool Wanted(bool live, bool dock, bool autoHide) { return live && dock && !autoHide; }
 
         // Высота полосы в точках экрана: высота дока в покое (в точках WPF) на масштаб экрана, с округлением вверх
         public static int Height(double restDip, double scale)
@@ -102,7 +46,8 @@ namespace DevTxt.DockApp
         }
 
         // Что Windows ответила → что занять (ABM_SETPOS). Windows могла поднять низ над другой полосой на том же краю
-        // или сузить её у боковых — высота остаётся нашей, отсчитывается от низа, который она дала. Ниже монитора не опускаем.
+        // (над панелью задач) или сузить её у боковых — высота остаётся нашей, отсчитывается от низа, который она дала.
+        // Ниже монитора не опускаем.
         public static PxRect Settle(PxRect answer, PxRect monitor, int height)
         {
             int bottom = Math.Min(answer.B, monitor.B);
@@ -118,163 +63,6 @@ namespace DevTxt.DockApp
             if (double.IsNaN(scale) || scale <= 0) scale = 1;
             return band.B / scale;
         }
-    }
-
-    // ───────── Пустая полоса внизу при верхней полосе ─────────
-    // С верхней полосой панель задач Windows спрятана целиком, но Проводник может держать за ней место внизу: её
-    // автоскрытие он принимает не всегда, а компактная панель Windows 11 (запущенная при TabletPostureTaskbar = 1)
-    // в свёрнутом виде держит 24 точки и автоскрытия не принимает вовсе. Дока внизу нет, и закрыть это место нечем —
-    // поэтому рабочая область главного монитора сама опускается до низа монитора (SPI_SETWORKAREA, как у RetroBar
-    // и ManagedShell). Проводник при любой перемене полос считает её заново — тогда её снова опускаем (не чаще
-    // MaxClaims раз в ClaimWindowMs). Полосу выключили или док ушёл — рабочая область возвращается такой, какой была.
-    static class StripRules
-    {
-        public const int MaxClaims = 6, ClaimWindowMs = 60000;
-
-        // Опускать ли: только в режиме верхней полосы, пока панель задач спрятана доком целиком (с треем у нас)
-        public static bool Wanted(bool barMode, bool fullSwap, bool taskbarHidden) { return barMode && fullSwap && taskbarHidden; }
-
-        // Какой сделать рабочую область. Меняется только низ, и только когда пустая полоса под рабочей областью целиком
-        // лежит в месте спрятанной панели задач (у нижнего края этого монитора, AppBarRules.Reserved без автоскрытия).
-        // Иначе — как есть: полосу держит кто-то другой, или держать нечего.
-        public static PxRect Claim(PxRect monitor, PxRect work, PxRect taskbar)
-        {
-            if (monitor.Height <= 0 || work.Height <= 0 || work.B > monitor.B || work.T < monitor.T) return work;
-            int gap = monitor.B - work.B;
-            if (gap <= 0) return work;
-            if (gap > AppBarRules.Reserved(monitor, taskbar, false)) return work;
-            return new PxRect(work.L, work.T, work.R, monitor.B);
-        }
-
-        // То же, но внизу остаётся keep точек — свёрнутая «Панель» (PanelRules) держит свою полосу, как свёрнутая панель
-        // задач Windows 11. Рабочая область кончается ровно над ней: если Проводник уже держит столько же (его спрятанная
-        // компактная панель — те же 24 точки), ничего не меняется и вместе не выходит 48; держит больше — низ опускается,
-        // меньше или ничего (автоскрытие) — поднимается. Полоса выше и места спрятанной панели, и своей — чужая: не трогаем.
-        public static PxRect Claim(PxRect monitor, PxRect work, PxRect taskbar, int keep)
-        {
-            if (keep <= 0) return Claim(monitor, work, taskbar);
-            if (monitor.Height <= 0 || work.Height <= 0 || work.B > monitor.B || work.T < monitor.T) return work;
-            keep = Math.Min(keep, monitor.Height / 2);
-            int want = monitor.B - keep, gap = monitor.B - work.B;
-            if (work.B == want) return work;
-            if (gap > Math.Max(keep, AppBarRules.Reserved(monitor, taskbar, false))) return work;
-            return new PxRect(work.L, work.T, work.R, want);
-        }
-
-        // Можно ли опустить ещё раз: claims — сколько раз уже опускали за последние ClaimWindowMs. Если Проводник всякий
-        // раз возвращает полосу сразу, не спорим с ним без конца (каждый раз развёрнутые окна встают заново).
-        public static bool MayClaim(int claims) { return claims < MaxClaims; }
-
-        // Сама Windows развёрнутые окна под новую рабочую область не подгоняет (это делается, только когда её ставит
-        // Проводник) — подгоняем их сами. win — окно, развёрнутое по старой рабочей области (выходит за её края не
-        // больше чем на рамку, Frame точек): новое место — тот же прямоугольник с низом, сдвинутым вслед за её низом.
-        // null — окно не развёрнуто по ней (другой монитор, уже подогнано, низ не менялся).
-        public const int Frame = 16;
-        public static PxRect? Refit(PxRect win, PxRect from, PxRect to)
-        {
-            int delta = to.B - from.B;
-            if (delta == 0 || from.Height <= 0 || to.Height <= 0) return null;
-            bool fits = win.L <= from.L && win.L >= from.L - Frame && win.R >= from.R && win.R <= from.R + Frame
-                && win.T <= from.T && win.T >= from.T - Frame && win.B >= from.B && win.B <= from.B + Frame;
-            if (!fits) return null;
-            return new PxRect(win.L, win.T, win.R, win.B + delta);
-        }
-
-        // Что вернуть, когда опускать больше не нужно: прежнюю рабочую область — только если сейчас стоит наша (иначе
-        // Проводник уже посчитал её сам, и трогать нечего). null — ничего не делать.
-        public static PxRect? Restore(bool claimed, PxRect now, PxRect ours, PxRect before)
-        {
-            if (!claimed || !now.Same(ours) || before.Height <= 0 || before.Same(ours)) return null;
-            return before;
-        }
-    }
-
-    // ───────── «Панель»: свёрнутая панель задач Windows 11 для планшетов, по-нашему ─────────
-    // В покое — полоса 24 точки во всю ширину внизу главного монитора с ручкой посередине (как индикатор «домой» у
-    // iPhone). Курсор дошёл до неё (или до неё донесли файлы, или щёлкнули по ручке) — панель за 250 мс поднимается до
-    // 48 точек: содержимое въезжает снизу и проявляется, ручка гаснет за 167 мс. Курсор ушёл — через 500 мс (случайный
-    // уход не в счёт) панель опускается за 167 мс, быстрее и тише. Пока открыто меню, панель, окна программы, несут
-    // значок или файлы — не опускается. Движение можно перебить посередине: оно идёт от того, где панель сейчас.
-    // У Windows она держит только свёрнутую высоту, как и сама Windows. Правила — без окон, их проверяет --selftest.
-    static class PanelRules
-    {
-        public const double CollapsedDip = 24, ExpandedDip = 48, HandleW = 108, HandleH = 4, Lift = 24;
-        public const int ExpandMs = 250, CollapseMs = 167, HandleMs = 167, LeaveMs = 500;
-
-        // Высота в точках экрана: точки WPF на масштаб, с округлением вверх
-        public static int Height(double dip, double scale) { return AppBarRules.Height(dip, scale); }
-
-        // Сколько внизу держать у Windows: всегда свёрнутую высоту — развёрнутая панель ложится поверх окон, как у Windows
-        public static int Reserve(int collapsedPx) { return Math.Max(0, collapsedPx); }
-
-        // Куда идти. expanded — панель сейчас развёрнута (или разворачивается); atStrip — курсор на свёрнутой полосе;
-        // over — над развёрнутой панелью; busy — открыто меню, панель, окна программы или значок в руке; dragIn — над
-        // панелью несут файлы; outsideMs — сколько курсор уже не над ней. Ответ — быть ли развёрнутой.
-        public static bool Expanded(bool expanded, bool atStrip, bool over, bool busy, bool dragIn, long outsideMs)
-        {
-            if (dragIn) return true;
-            if (busy) return expanded;
-            if (!expanded) return atStrip;
-            if (over || atStrip) return true;
-            return outsideMs < LeaveMs;
-        }
-
-        // Как выглядит панель при развёрнутости p (0 — свёрнута, 1 — развёрнута): высота подложки, на сколько содержимое
-        // ещё ниже своего места, его прозрачность и прозрачность ручки (она гаснет быстрее, чем въезжает содержимое)
-        public static void Pose(double p, out double surface, out double lift, out double content, out double handle)
-        {
-            if (double.IsNaN(p)) p = 0;
-            p = Math.Max(0, Math.Min(1, p));
-            surface = CollapsedDip + (ExpandedDip - CollapsedDip) * p;
-            lift = Lift * (1 - p);
-            content = p;
-            handle = Math.Max(0, 1 - p * ExpandMs / (double)HandleMs);
-        }
-
-        // Щелчки сверху над свёрнутой полосой (там пусто) уходят окнам под ней: y — от верха окна панели в точках WPF
-        public static bool PassThrough(double y, double p)
-        {
-            double surface, lift, content, handle;
-            Pose(p, out surface, out lift, out content, out handle);
-            return y < ExpandedDip - surface;
-        }
-
-        // Полоска под значком: как у Windows 11 — 6 точек у запущенной, 16 цвета акцента у окна впереди
-        public static double Dash(bool running, bool active) { return !running ? 0 : active ? 16 : 6; }
-    }
-
-    // Движение одного числа от 0 до 1 с кривой Windows 11 cubic-bezier(0, 0, 0, 1). Перебили — новое движение идёт от
-    // того, где число сейчас, и длится столько, сколько осталось пройти (полный путь — ms), без скачков.
-    class PanelMotion
-    {
-        double from, to, now;
-        long start;
-        int ms;
-
-        public PanelMotion(double at) { from = to = now = at; }
-
-        public double Target { get { return to; } }
-        public bool Running(long t) { return Value(t) != to; }
-
-        public double Value(long t)
-        {
-            if (ms <= 0) { now = to; return now; }
-            double k = Math.Min(1, Math.Max(0, (t - start) / (double)ms));
-            now = from + (to - from) * Bezier.Fluent.Ease(k);
-            if (k >= 1) { now = to; ms = 0; }
-            return now;
-        }
-
-        // К target за full мс полного пути (с текущего места — за долю); full ≤ 0 — сразу
-        public void Go(double target, long t, int full)
-        {
-            double at = Value(t);
-            from = at; to = target; start = t;
-            ms = full <= 0 ? 0 : (int)Math.Round(full * Math.Abs(target - at));
-            if (ms <= 0) now = to;
-        }
-
-        public void Set(double v) { from = to = now = v; ms = 0; }
     }
 
     // ───────── «Док»: щелчки и прыжки по привычкам Windows ─────────
@@ -305,10 +93,9 @@ namespace DevTxt.DockApp
     // ───────── Виден ли док ─────────
     static class Presence
     {
-        // Дока не должно быть видно совсем: впереди игра или видео на весь экран, или выбрана компактная панель Windows
-        public static bool Away(bool fullscreen, string bar) { return fullscreen || bar == "modern"; }
-        // …или включена верхняя полоса: она вместо панели задач, внизу экрана ничего нет
-        public static bool Away(bool fullscreen, string bar, bool topBar) { return topBar || Away(fullscreen, bar); }
+        // Дока не должно быть видно совсем: впереди игра или видео на весь экран, или вид «Док» не выбран (в 0.8 его
+        // нет: внизу всегда родная панель Windows, а у dock.txt — верхняя полоса или ничего своего)
+        public static bool Away(bool fullscreen, bool dockView) { return fullscreen || !dockView; }
 
         // Окно дока спрятано (visible — как его видит сама Windows), а ему место на экране — показать снова, кто бы
         // его ни спрятал. live — настоящий док с окном (не снимок, не --demo, не --headless).
@@ -316,88 +103,295 @@ namespace DevTxt.DockApp
     }
 
     // ───────── Компактная панель задач Windows 11 ─────────
-    // TabletPostureTaskbar: тонкая полоса с часами, которая разворачивается, когда нужна. Нужна она только в режиме
-    // «modern» — его ведёт вид «compact» (Target). При «dock» она мешает: спрятанная, она всё равно держит внизу место (24 точки свёрнутая, 72 развёрнутая)
-    // и не принимает автоскрытие, — поэтому выключается. При «both» — как было до дока (original; −1 — не записано,
-    // тогда не трогаем). Ответ — нужное значение, −1 — оставить как есть.
-    static class CompactRules
+    // TabletPostureTaskbar в реестре пользователя: 1 — тонкая полоса с ручкой, которая выезжает, когда нужна; 0 — обычная
+    // панель. Применяется после перезапуска Проводника. Док пишет это значение только по слову человека: он сменил
+    // настройку «Панель задач Windows» в core.txt или ответил «Включить» на вопрос при первом запуске. При запуске дока,
+    // после перезапуска Проводника (TaskbarCreated) и при любой другой смене настроек значение только читается.
+    static class TaskbarRules
     {
-        public static int Want(string bar, int original)
-        {
-            if (bar == "modern") return 1;
-            if (bar == "dock") return 0;
-            return original >= 0 ? original : -1;
-        }
+        public const string Compact = "compact", Default = "default";
+        public const string BySetting = "setting", ByConsent = "consent";
 
-        // По какому режиму вести компактную панель (bar для CompactFor). В виде «compact» — «modern»: панель включается.
-        // null — не трогать её вовсе: в остальных видах (сейчас на доработке) панель задач Windows спрятана целиком,
-        // и ради неё незачем ни писать в реестр, ни перезапускать Проводник.
-        public static string Target(string view) { return view == "compact" ? "modern" : null; }
+        // Можно ли записать значение по этому поводу: только настройка и ответ «Включить»
+        public static bool MayWrite(string why) { return why == BySetting || why == ByConsent; }
 
-        // Перезапускать ли Проводник ради компактной панели: только когда значение в реестре правда пришлось поменять
-        // (CompactFor вернул true) — в том числе при запуске дока: своего окна «Shell_TrayWnd» в этом виде нет, и новому
-        // Проводнику ждать некого. Второй раз то же значение не меняется — перезапуск не повторяется по кругу.
-        public static bool Restart(string now, bool changed) { return changed && now != null; }
-    }
-
-    // ───────── Сторож оболочки ─────────
-    // В виде «compact» своей панели у дока нет: пропала панель задач Проводника — человек остаётся без неё. Её нет
-    // (TrayHost.ExplorerTray — ноль) MissingMs подряд — пора перезапустить Проводник. После попытки (своей или любой
-    // другой: Restarted) — не раньше чем через CooldownMs. Время — миллисекунды снаружи.
-    class ShellWatch
-    {
-        public const int MissingMs = 15000, CooldownMs = 60000;
-        long since = -1, last;
-        bool tried;
-
-        // Очередной взгляд (раз в секунду). true — перезапустить Проводник сейчас.
-        public bool Step(long now, bool trayPresent)
-        {
-            if (trayPresent) { since = -1; return false; }
-            if (since < 0) since = now;
-            if (now - since < MissingMs) return false;
-            if (tried && now - last < CooldownMs) return false;
-            Restarted(now);
-            return true;
-        }
-
-        // Проводник перезапустили (кнопкой, ради компактной панели или сторожем): отсчёт начинается заново
-        public void Restarted(long now) { tried = true; last = now; since = -1; }
+        // Значение настройки «taskbar» по значению в реестре
+        public static string Value(bool compact) { return compact ? Compact : Default; }
     }
 
     // ───────── Перезапуск Проводника ─────────
-    // Пока есть хоть одно окно «Shell_TrayWnd» самого дока (TrayHost.cs), Проводник не трогаем: новый Проводник, найдя
-    // чужую панель задач, ждёт её и зависает. ownTray — такое окно есть (по самой Windows, а не по нашим флагам).
-    static class ExplorerRules
+    // Один на всех: кнопка «Перезапустить Проводник» в core.txt и в меню, трей core.txt, окно «Панель задач пропала»,
+    // смена настройки «Панель задач Windows» и «Включить» в вопросе при первом запуске. Сам по себе он не начинается
+    // никогда. Завершается только процесс оболочки (хозяин настоящей панели задач, без неё — окна оболочки или рабочего
+    // стола), а не все explorer.exe: окна папок в отдельном процессе остаются. Пока core.txt остановил Проводник ради
+    // модов Windhawk, не трогаем ничего — он запустит его сам.
+    static class RestartRules
     {
-        // Можно ли попросить Проводник закрыться
-        public static bool MayAskExit(bool ownTray) { return !ownTray; }
+        public const int CooldownMs = 60000, ShellWaitMs = 3000, CheckAfterMs = 10000;
+        // Ожидание оболочки: смотрим раз в ShellPollMs; пока поднимается новый explorer.exe — до ShellWaitMaxMs.
+        // Завершить Проводник не дали — до KillWaitMs смотрим, не выходит ли он всё-таки сам.
+        public const int ShellWaitMaxMs = 10000, ShellPollMs = 500, KillWaitMs = 2000;
+        // Сколько верить отметке core.txt «Проводник остановлен», считая от времени в ней. Пока жив его помощник — до
+        // CoreMaxMs: дольше core.txt его не ждёт (минута на запуск, пять минут на работу, четверть минуты на отмену и две
+        // попытки по 10 секунд запустить Проводник). Помощника уже нет — до CoreQuietMs: core.txt либо как раз
+        // запускает Проводник, либо не смог и оставил отметку — тогда она больше не держит ни сторожа, ни кнопки.
+        public const int CoreMaxMs = 600000, CoreQuietMs = 120000;
+        // Отметка есть, а прочесть её не дали или она пуста (core.txt пишет её прямо сейчас) — держит, только пока она
+        // записана не дальше CoreBusyMs от «сейчас» (CoreBusy)
+        public const int CoreBusyMs = 10000;
+        public const string CoreProcess = "Core", Explorer = "explorer";
 
-        // Можно ли запустить новый explorer.exe после того, как прежний завершён: только когда оболочку не подняла сама
-        // Windows (нет ни панели задач Проводника, ни нового explorer.exe — freshExplorer) и нашего окна трея нет.
-        // Иначе — оставить как есть: новый explorer.exe поверх живого лишь открыл бы папку или завис бы на нашем окне.
-        public static bool MayStartShell(bool ownTray, bool explorerTray, bool freshExplorer)
+        // Почему перезапускать нельзя (null — можно). running — перезапуск уже идёт; sinceLast — сколько мс назад начался
+        // прошлый (−1 — ещё не было); coreHolds — Проводник остановлен core.txt нарочно (CoreHolds); gone — панели задач
+        // Проводника нет уже ShellGoneWatch.MissingMs после конца прошлого перезапуска (ShellGoneWatch.Gone). Минута
+        // тишины бережёт живую или только что поднятую оболочку от второго завершения подряд; пропавшую беречь не от
+        // чего — тогда перезапуск можно сразу (например, кнопкой в окне «Панель задач пропала» после неудачного).
+        public static string Refuse(bool running, long sinceLast, bool coreHolds, bool gone)
         {
-            return !ownTray && !explorerTray && !freshExplorer;
+            if (running) return "Проводник уже перезапускается";
+            if (coreHolds) return "Проводник сейчас остановлен core.txt ради модов Windhawk — core.txt запустит его сам";
+            if (!gone && sinceLast >= 0 && sinceLast < CooldownMs) return "Проводник перезапускался меньше минуты назад — попробуйте чуть позже";
+            return null;
+        }
+
+        // Отметка core.txt «Проводник остановлен» (%LOCALAPPDATA%\dev.txt\core\explorer-stopped, внутри — «<время>
+        // core.txt <номер процесса> helper <номер помощника>»). Действует, только пока этот процесс жив и это правда
+        // core.txt (Core.exe), и не дольше, чем core.txt сам держит Проводник остановленным (CoreMaxMs, CoreQuietMs;
+        // помощник — тоже Core.exe). Иначе отметка старая и не в счёт: core.txt не смог запустить Проводник и оставил
+        // её — тогда сторож и кнопки снова работают. Без времени или со временем больше минуты впереди — тоже не в счёт.
+        // now — сейчас (местное время, как в отметке); nameOf — имя процесса без .exe по номеру (null — такого нет).
+        public static bool CoreHolds(string marker, DateTime now, Func<int, string> nameOf)
+        {
+            if (string.IsNullOrEmpty(marker) || nameOf == null) return false;
+            string[] parts = marker.Trim().Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            DateTime at;
+            if (parts.Length == 0 || !DateTime.TryParseExact(parts[0], "s", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out at)) return false;
+            double age = (now - at).TotalMilliseconds;
+            if (age < -60000 || age > CoreMaxMs) return false;
+            if (!IsCore(PidAfter(parts, "core.txt"), nameOf)) return false;
+            return age <= CoreQuietMs || IsCore(PidAfter(parts, "helper"), nameOf);
+        }
+
+        // Отметку не прочесть (занята) или она пуста: core.txt как раз её пишет — если она свежая: written — когда её
+        // записали (время файла), now — сейчас. Старая пустая или надолго занятая отметка (запись прервалась, файл держит
+        // кто-то ещё) не держит — иначе, пока жив Core.exe, молчали бы и сторож, и кнопки перезапуска.
+        public static bool CoreBusy(DateTime written, DateTime now)
+        {
+            double age = (now - written).TotalMilliseconds;
+            return age >= -CoreBusyMs && age <= CoreBusyMs;
+        }
+
+        // Номер процесса после слова label в отметке; 0 — его нет
+        static int PidAfter(string[] parts, string label)
+        {
+            int at = Array.IndexOf(parts, label), pid;
+            return at >= 0 && at + 1 < parts.Length && int.TryParse(parts[at + 1], out pid) && pid > 0 ? pid : 0;
+        }
+
+        static bool IsCore(int pid, Func<int, string> nameOf)
+        {
+            if (pid <= 0) return false;
+            string name = nameOf(pid);
+            return name != null && string.Equals(name, CoreProcess, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Чей процесс завершать: хозяин настоящей панели задач (tray), без неё — окна оболочки (shell, GetShellWindow),
+        // без него — рабочего стола (progman). Только explorer.exe и никогда не сам док (self). 0 — завершать некого.
+        public static uint Target(uint tray, uint shell, uint progman, uint self, Func<uint, string> nameOf)
+        {
+            foreach (uint pid in new uint[] { tray, shell, progman })
+            {
+                if (pid == 0 || pid == self) continue;
+                string name = nameOf != null ? nameOf(pid) : null;
+                if (name != null && string.Equals(name, Explorer, StringComparison.OrdinalIgnoreCase)) return pid;
+            }
+            return 0;
+        }
+
+        // Что делать: target — кого завершать (Target); anyExplorer — в этом сеансе есть хоть один explorer.exe.
+        // «kill» — завершить его и подождать, не поднимет ли Windows оболочку сама; «start» — нет ни оболочки, ни
+        // explorer.exe: сразу запустить; «wait» — explorer.exe есть, а окон оболочки нет (он мог ещё запускаться):
+        // подождать ShellWaitMs и запустить, только если оболочка так и не появилась.
+        public static string Plan(uint target, bool anyExplorer)
+        {
+            if (target != 0) return "kill";
+            return anyExplorer ? "wait" : "start";
+        }
+
+        // Что делать, ожидая оболочку спустя elapsedMs: «back» — оболочка вернулась (shellBack: новая панель задач, а при
+        // плане «wait» — и окно оболочки), explorer.exe не нужен; «wait» — ждём дальше; «start» — ждать больше нечего.
+        // Рано кончает ожидание только вернувшаяся оболочка. Новый explorer.exe без неё (freshExplorer) лишь продлевает
+        // ожидание до ShellWaitMaxMs: он может поднимать оболочку, а может оказаться окном папки или упасть — тогда
+        // по-прежнему нужен свой explorer.exe. Без нового explorer.exe ждём ShellWaitMs. Так выбрано нарочно: новый
+        // explorer.exe, который и за ShellWaitMaxMs не поднял ни панели, ни окна оболочки, считаем неудачным — лучше
+        // запустить свой, чем оставить Windows без оболочки. Окно оболочки к этому времени есть — свой не запускается
+        // (FinalStart).
+        public static string StartAfterWait(bool shellBack, bool freshExplorer, long elapsedMs)
+        {
+            if (shellBack) return "back";
+            if (elapsedMs < ShellWaitMs) return "wait";
+            if (freshExplorer && elapsedMs < ShellWaitMaxMs) return "wait";
+            return "start";
+        }
+
+        // Ожидание целиком: раз в ShellPollMs, пока StartAfterWait не скажет «back» или «start». back, fresh — что сейчас;
+        // elapsed — сколько мс прошло с начала; sleep — подождать. Кончается всегда: даже с остановившимися часами — не
+        // больше ShellWaitMaxMs / ShellPollMs взглядов.
+        public static string WaitShell(Func<bool> back, Func<bool> fresh, Func<long> elapsed, Action<int> sleep)
+        {
+            string next = StartAfterWait(back(), fresh(), elapsed());
+            for (int n = 0; next == "wait" && n < ShellWaitMaxMs / ShellPollMs; n++)
+            {
+                sleep(ShellPollMs);
+                next = StartAfterWait(back(), fresh(), elapsed());
+            }
+            return next == "wait" ? "start" : next;
+        }
+
+        // Завершить Проводник не дали (он запущен от имени администратора, мешает защита) — жив ли он. Смотрим, не открывая
+        // процесс: name — имя процесса по номеру из списка процессов Windows (null — его нет), window — окно, по которому
+        // его нашли (панель задач, окно оболочки или рабочего стола), ещё существует. Жив — оболочка на месте.
+        public static bool StillShell(string name, bool window)
+        {
+            return window || (name != null && string.Equals(name, Explorer, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // После попытки завершить Проводник. killed — Kill прошёл (а не просто процесс открылся: ждать его выхода — уже
+        // не в счёт); stillShell — жив ли он (StillShell), sleep — подождать. «killed» — завершён; не дали — смотрим раз
+        // в ShellPollMs до KillWaitMs: «alive» — жив, оболочка на месте, второй explorer.exe не нужен; «exited» — вышел
+        // сам, ждём оболочку как обычно.
+        public static string AfterKill(bool killed, Func<bool> stillShell, Action<int> sleep)
+        {
+            if (killed) return "killed";
+            bool alive = stillShell();
+            for (int n = 0; alive && n < KillWaitMs / ShellPollMs; n++)
+            {
+                sleep(ShellPollMs);
+                alive = stillShell();
+            }
+            return alive ? "alive" : "exited";
+        }
+
+        // Ожидание кончилось без оболочки — запускать ли explorer.exe. shellWindow — окно оболочки (GetShellWindow) есть,
+        // shellPid — чьё оно; target — кого завершали (0 — никого); coreHolds — core.txt как раз остановил Проводник.
+        // «skip» — окно оболочки есть и оно не того, кого завершили: Проводник жив и, может быть, ещё поднимает панель —
+        // новый explorer.exe лишь открыл бы окно папки; «core» — не трогаем, core.txt запустит его сам; «start» — запустить.
+        public static string FinalStart(bool shellWindow, uint shellPid, uint target, bool coreHolds)
+        {
+            if (shellWindow && shellPid != target) return "skip";
+            if (coreHolds) return "core";
+            return "start";
         }
     }
 
-    // ───────── Док закрыт на доработку ─────────
-    // Тем, у кого он уже стоит, док один раз предлагает вернуть панель задач Windows как по умолчанию
-    // (DockWindow.RestoreWindows). Ответ — файл rework-asked.txt рядом с настройками, не реестр.
-    static class ReworkRules
+    // Один перезапуск за раз и не чаще раза в CooldownMs на все поводы вместе (кроме пропавшей панели задач: gone,
+    // RestartRules.Refuse). Время — миллисекунды снаружи.
+    class RestartGate
     {
-        public const string Marker = "rework-asked.txt";
-        // Сколько секунд ждать перезапуска Проводника, прежде чем выйти: поток перезапуска фоновый и умер бы вместе
-        // с доком. Сам перезапуск — до 5 с на завершение explorer.exe и до 3 с ожидания оболочки, с запасом.
-        public const int RestartWaitMs = 12000;
+        bool running, ever;
+        long last;
+        int started;
 
-        // Спросить ли при запуске: только настоящий док (live) и только пока не ответили
-        public static bool Ask(bool live, bool answered) { return live && !answered; }
+        public bool Running { get { return running; } }
 
-        // Перезапускать ли Проводник при возврате: значение в реестре правда пришлось поменять или панели задач
-        // Проводника сейчас нет вовсе. Иначе панель Windows и так обычная — открытые папки трогать незачем.
-        public static bool Restart(bool changed, bool explorerTray) { return changed || !explorerTray; }
+        // Сколько перезапусков начато. Перезапуск может начаться и кончиться между двумя взглядами сторожа (план «start»
+        // — мгновенный): по этому счётчику сторож узнаёт о нём и тогда (ShellGoneWatch.Step).
+        public int Started { get { return started; } }
+
+        // Можно ли начать сейчас (null — можно), ничего не меняя
+        public string Check(long now, bool coreHolds, bool gone) { return RestartRules.Refuse(running, ever ? now - last : -1, coreHolds, gone); }
+
+        // Начать, если можно: null — начат (до Done второй не начнётся), иначе — почему нельзя
+        public string Begin(long now, bool coreHolds, bool gone)
+        {
+            string no = Check(now, coreHolds, gone);
+            if (no != null) return no;
+            running = true; ever = true; last = now; started++;
+            return null;
+        }
+
+        public void Done() { running = false; }
+    }
+
+    // ───────── Сторож панели задач ─────────
+    // Панели задач Проводника нет MissingMs подряд — док показывает окно «Панель задач пропала» с кнопкой перезапуска.
+    // Сам он Проводник не перезапускает никогда. Окно — один раз на пропажу: снова — когда панель хоть раз вернулась
+    // или когда Проводник перезапускали (или его держал core.txt), а панели всё равно нет. Пока Проводник остановлен
+    // нарочно (core.txt ради модов или идёт перезапуск самим доком: held), время не считается. О перезапуске сторож
+    // узнаёт и по счётчику (restarts — RestartGate.Started): мгновенный перезапуск мог пройти между двумя взглядами.
+    class ShellGoneWatch
+    {
+        public const int MissingMs = 15000;
+        long since = -1;
+        bool told;
+        int seen;
+
+        public bool Missing { get { return since >= 0; } }
+
+        // Панели нет уже MissingMs, и всё это время Проводник никто не перезапускал: пропала по-настоящему — минута
+        // тишины между перезапусками тогда не нужна (RestartRules.Refuse)
+        public bool Gone(long now) { return since >= 0 && now - since >= MissingMs; }
+
+        // То же со счётчиком перезапусков: начатый после последнего взгляда перезапуск (он мог уже и кончиться, а новый
+        // explorer.exe ещё поднимается) — тоже перезапуск, панель не «пропала», и минута тишины снова в силе
+        public bool Gone(long now, int restarts) { return restarts == seen && Gone(now); }
+
+        // Раз в секунду, со счётчиком перезапусков: был новый перезапуск — счёт пропажи и окно начинаются заново
+        // (окно «Панель задач пропала» снова покажется через MissingMs, если панель так и не вернулась)
+        public bool Step(long now, bool present, bool held, int restarts)
+        {
+            if (restarts != seen) { seen = restarts; since = -1; told = false; }
+            return Step(now, present, held);
+        }
+
+        // Раз в секунду. present — панель задач Проводника есть. true — показать окно сейчас.
+        public bool Step(long now, bool present, bool held)
+        {
+            if (present || held) { since = -1; told = false; return false; }
+            if (since < 0) since = now;
+            if (told || now - since < MissingMs) return false;
+            told = true;
+            return true;
+        }
+    }
+
+    // ───────── Вопрос про компактную панель ─────────
+    // При первом запуске 0.8 док один раз спрашивает, включить ли компактную панель задач Windows 11. Ответ — файл
+    // compact-asked.txt рядом с настройками («yes» или «no», время и откуда ответ), не реестр. Ответ — только то, что
+    // сделал человек: «Включить» (записывается, только когда компактная панель на самом деле включилась), «Не сейчас»,
+    // крестик, Esc, Alt+F4 и любой выбор «Панели задач» на странице дока в core.txt. Окно, закрытое выходом дока
+    // (core.txt закрыл или обновляет его, выход из Windows), — не ответ: вопрос будет при следующем запуске.
+    // Тех, у кого панель уже компактная (обновились с 0.7.x), не спрашиваем и не спросим: им сразу пишется «yes».
+    // Ответ «Вернуть» в 0.7.5 (rework-asked.txt с «restore») — тоже «no»: Legacy.cs переносит его сюда, и компактную
+    // панель им док не предложит.
+    static class ConsentRules
+    {
+        public const string Marker = "compact-asked.txt", Yes = "yes", No = "no";
+        // Откуда ответ, кроме TaskbarRules.BySetting и ByConsent: панель была компактной ещё до 0.8; ответ из 0.7.5
+        public const string Already = "already", Rework = "rework";
+
+        // Спросить ли: настоящий док (live), панель ещё не компактная и ответа нет
+        public static bool Ask(bool live, bool compact, bool answered) { return live && !compact && !answered; }
+
+        // Закрыть ли вопрос без вопроса («yes already»): настоящий док, панель уже компактная, ответа ещё нет
+        public static bool Settle(bool live, bool compact, bool answered) { return live && compact && !answered; }
+
+        // Записать ли «no», когда окно вопроса закрылось: только если закрыл его человек (byPerson) и не «Включить»
+        public static bool RememberNo(bool byPerson, bool yes) { return byPerson && !yes; }
+
+        // Строка для файла; why — откуда ответ (необязательно)
+        public static string Line(bool yes, DateTime at) { return Line(yes, at, null); }
+        public static string Line(bool yes, DateTime at, string why)
+        {
+            return (yes ? Yes : No) + " " + at.ToString("s") + (string.IsNullOrEmpty(why) ? "" : " " + why) + "\r\n";
+        }
+
+        // Ответ из файла: «yes» — только если так и записано; всё остальное (и пустой файл) — «no»: файл есть — ответили
+        public static string Answer(string text)
+        {
+            string t = (text ?? "").Trim();
+            return t.StartsWith(Yes, StringComparison.OrdinalIgnoreCase) ? Yes : No;
+        }
     }
 
     // ───────── Появление от края при автоскрытии ─────────
@@ -424,46 +418,6 @@ namespace DevTxt.DockApp
         }
 
         public void Reset() { since = -1; }
-    }
-
-    // ───────── Win+1…9 ─────────
-    // Как у панели задач Windows: Win+цифра — закреплённое приложение с этим номером. Не запущено — запустить; запущено —
-    // вывести вперёд; уже впереди — следующее окно или свернуть. Ровно то же, что щелчок по значку (Logic.Decide).
-    static class WinDigit
-    {
-        public const int First = 0x31, Last = 0x39;   // верхний ряд, 1…9
-
-        // Номер закреплённого (0…8) по клавише, нажатой при зажатой кнопке Windows; −1 — не наше: другая клавиша
-        // или к цифре добавили Shift, Ctrl, Alt — эти сочетания остаются у Windows
-        public static int Index(int vk, bool shift, bool ctrl, bool alt)
-        {
-            if (vk < First || vk > Last || shift || ctrl || alt) return -1;
-            return vk - First;
-        }
-
-        // Закреплённое с этим номером, по порядку в доке; null — столько закреплённых нет
-        public static DockItem Pinned(List<DockItem> items, int index)
-        {
-            if (items == null || index < 0) return null;
-            int n = 0;
-            foreach (DockItem i in items)
-            {
-                if (!i.Pinned) continue;
-                if (n++ == index) return i;
-            }
-            return null;
-        }
-
-        // Что сделать по Win+цифре; false — делать нечего (столько закреплённых нет)
-        public static bool Decide(List<DockItem> items, int index, IntPtr foreground, out DockItem item, out Click what, out IntPtr target)
-        {
-            item = Pinned(items, index);
-            target = IntPtr.Zero;
-            what = Click.Launch;
-            if (item == null) return false;
-            what = Logic.Decide(item, foreground, out target);
-            return true;
-        }
     }
 
     // ───────── Сообщения Windows об окнах ─────────

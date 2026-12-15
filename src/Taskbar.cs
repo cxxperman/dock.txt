@@ -1,298 +1,364 @@
-// dock.txt. Taskbar.cs — док вместо панели задач Windows: своё место внизу экрана (AppBar), меню приложений по кнопке
-// Windows и Win+1…9.
-// Панель задач не удаляется и не ломается: ей включается автоскрытие (чтобы окна занимали весь экран) и она
-// прячется. Как было — записано в файл рядом с настройками: при выходе дока всё возвращается, а если док упал,
-// вернёт core.txt (он смотрит на этот же файл) или сам док при следующем запуске.
+// dock.txt. Taskbar.cs — панель задач Windows такой, какая она есть: компактная ли она (TabletPostureTaskbar) и где
+// Проводник, — и бережный перезапуск Проводника. Док её не прячет, своим окном не подменяет и рабочую область не
+// трогает: внизу экрана всегда родная панель Windows. Значение TabletPostureTaskbar док пишет только по слову человека
+// (TaskbarRules в Habits.cs); перезапуск — один за раз и не чаще раза в минуту на все поводы вместе (RestartGate).
+// Остатки от 0.7.x (спрятанная панель, своё окно трея, опущенная рабочая область) убирает Legacy.cs.
+// Здесь же своё место дока внизу экрана (AppBar, для вида «Док») и сочетания с кнопкой Windows от имени человека.
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Windows.Threading;
 
 namespace DevTxt.DockApp
 {
-    static class TaskbarSwap
+    // ───────── Компактная панель задач Windows 11 ─────────
+    // Тонкая полоса с ручкой, которая выезжает, когда нужна. В Windows она задумана для планшетов, включается значением
+    // TabletPostureTaskbar в реестре пользователя и применяется после перезапуска Проводника.
+    // compact.txt рядом с настройками — запись 0.7.x о том, каким было это значение до дока. 0.8 её не пишет, не стирает
+    // и ничего по ней не делает: она остаётся для core.txt, который при удалении дока может вернуть панель как было.
+    static class TaskbarMode
     {
-        [StructLayout(LayoutKind.Sequential)]
-        struct APPBARDATA { public int Size; public IntPtr Hwnd; public uint Callback, Edge; public int L, T, R, B; public IntPtr Param; }
-        [DllImport("shell32.dll")] static extern IntPtr SHAppBarMessage(uint msg, ref APPBARDATA data);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
-        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);   // без ожидания: занятый Проводник не должен останавливать док
-        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
-        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
-        [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
-        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
-        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
-        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
 
-        const uint ABM_GETSTATE = 4, ABM_GETTASKBARPOS = 5, ABM_SETSTATE = 10;
-        const int ABS_AUTOHIDE = 1, ABS_ALWAYSONTOP = 2;
+        // Проводник запустился или перезапустился: его панель задач создана заново
+        public static readonly uint TaskbarCreated = RegisterWindowMessage("TaskbarCreated");
 
-        public static bool Active;            // панель задач сейчас спрятана доком
-        static int before = -1;               // её состояние до нас
-        static DateTime peekUntil = DateTime.MinValue;
-        public static readonly uint TaskbarCreated = RegisterWindowMessage("TaskbarCreated");   // Проводник перезапустился
+        const string ExplorerKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer", ValueName = "TabletPostureTaskbar";
 
-        static string Marker(string dir) { return dir == null ? null : Path.Combine(dir, "taskbar.txt"); }
+        // Настоящий док на экране пользователя (не --demo, --headless, --shot, --record и не проверка): только тогда
+        // читается и пишется реестр и перезапускается Проводник. Иначе значение живёт в памяти. Ставит Program.
+        public static bool Live;
+        static bool memory;
+        static int writes;
 
-        // Панель Проводника, а не окно трея самого дока (TrayHost.cs — тоже «Shell_TrayWnd», и оно стоит первым)
-        static IntPtr Bar() { return TrayHost.ExplorerTray(); }
+        // Для проверок: сколько раз значение записали
+        public static int Writes { get { return writes; } }
 
-        static void ShowAll(bool show)
-        {
-            IntPtr main = Bar();
-            if (main != IntPtr.Zero && IsWindowVisible(main) != show) ShowWindowAsync(main, show ? 5 : 0);   // SW_SHOW / SW_HIDE
-            // Панели задач на других мониторах
-            IntPtr other = IntPtr.Zero;
-            while ((other = FindWindowEx(IntPtr.Zero, other, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
-                if (IsWindowVisible(other) != show) ShowWindowAsync(other, show ? 5 : 0);
-        }
-
-        static int GetState()
-        {
-            var d = new APPBARDATA { Size = Marshal.SizeOf(typeof(APPBARDATA)), Hwnd = Bar() };
-            return SHAppBarMessage(ABM_GETSTATE, ref d).ToInt32();
-        }
-
-        static void SetState(int state)
-        {
-            var d = new APPBARDATA { Size = Marshal.SizeOf(typeof(APPBARDATA)), Hwnd = Bar(), Param = new IntPtr(state) };
-            SHAppBarMessage(ABM_SETSTATE, ref d);
-        }
-
-        // Прошлый запуск дока не вернул панель задач (упал, его закрыли силой): что было до него
-        static int Recorded(string dir)
-        {
-            try
-            {
-                string f = Marker(dir);
-                int v;
-                if (f != null && File.Exists(f) && int.TryParse(File.ReadAllText(f).Trim(), out v)) return v;
-            }
-            catch { }
-            return -1;
-        }
-
-        // Спрятать панель задач Windows. Её прежнее состояние записывается до того, как что-то поменяется.
-        public static void Take(string dir)
-        {
-            if (Bar() == IntPtr.Zero) return;   // Проводника нет — прятать нечего
-            if (!Active)
-            {
-                int old = Recorded(dir);
-                before = old >= 0 ? old : GetState();
-                try { string f = Marker(dir); if (f != null) { Directory.CreateDirectory(dir); File.WriteAllText(f, before.ToString()); } } catch { }
-                Active = true;
-            }
-            if ((GetState() & ABS_AUTOHIDE) == 0) SetState(ABS_AUTOHIDE | (before & ABS_ALWAYSONTOP));   // окна получают весь экран
-            ShowAll(false);
-        }
-
-        // Своё место доку можно занимать: панель задач уже спрятана им — или её нет вовсе (Проводник не запущен)
-        public static bool Taken { get { return Active || Bar() == IntPtr.Zero; } }
-
-        // Ещё раз попросить автоскрытие у спрятанной доком панели задач, если его у неё нет (Windows могла не принять
-        // прошлую просьбу или его сбросил кто-то другой). true — оно уже включено; false — попросили, применится не сразу.
-        public static bool EnsureAutoHide()
-        {
-            if (!Active || Bar() == IntPtr.Zero) return true;
-            if ((GetState() & ABS_AUTOHIDE) != 0) return true;
-            SetState(ABS_AUTOHIDE | (before & ABS_ALWAYSONTOP));
-            return false;
-        }
-
-        // Где стоит панель задач Windows (точки экрана) и включено ли у неё автоскрытие. Только чтение.
-        public static bool Where(out PxRect rect, out bool autoHide)
-        {
-            rect = new PxRect();
-            autoHide = false;
-            IntPtr bar = Bar();
-            if (bar == IntPtr.Zero) return false;
-            var d = new APPBARDATA { Size = Marshal.SizeOf(typeof(APPBARDATA)), Hwnd = bar };
-            if (SHAppBarMessage(ABM_GETTASKBARPOS, ref d) != IntPtr.Zero) rect = new PxRect(d.L, d.T, d.R, d.B);
-            else
-            {
-                RECT r;
-                if (!GetWindowRect(bar, out r)) return false;
-                rect = new PxRect(r.L, r.T, r.R, r.B);
-            }
-            autoHide = (GetState() & ABS_AUTOHIDE) != 0;
-            return true;
-        }
-
-        // Вернуть панель задач такой, какой она была
-        public static void Give(string dir)
-        {
-            int old = Active ? before : Recorded(dir);
-            Active = false;
-            if (old >= 0) SetState(old);
-            ShowAll(true);
-            try { string f = Marker(dir); if (f != null && File.Exists(f)) File.Delete(f); } catch { }
-        }
-
-        // Остался след от прошлого запуска, а замена выключена — возвращаем
-        public static void Recover(string dir)
-        {
-            if (!Active && Recorded(dir) >= 0) Give(dir);
-        }
-
-        // Ненадолго показать панель задач — например, ради значков в трее. Спрячется сама, когда курсор уйдёт с неё.
-        public static void Peek()
-        {
-            if (!Active) return;
-            peekUntil = DateTime.UtcNow.AddSeconds(6);
-            ShowAll(true);
-        }
-
-        // Курсор над панелью задач (пока она показана ради трея — не прячем)
-        static bool CursorOnTaskbar()
-        {
-            RECT r; POINT p;
-            IntPtr main = Bar();
-            return main != IntPtr.Zero && IsWindowVisible(main) && GetWindowRect(main, out r) && GetCursorPos(out p) && p.X >= r.L && p.X < r.R && p.Y >= r.T - 8 && p.Y < r.B;
-        }
-
-        // ───────── Компактная панель задач Windows 11 ─────────
-        // Тонкая полоса с часами и треем, которая разворачивается, когда нужна. В Windows она задумана для планшетов,
-        // включается значением TabletPostureTaskbar в реестре пользователя и применяется после перезапуска Проводника.
-        const string ExplorerKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer";
-
-        public static int Compact
+        public static bool Compact
         {
             get
             {
-                try { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ExplorerKey)) { object v = k != null ? k.GetValue("TabletPostureTaskbar") : null; return v is int ? (int)v : 0; } }
-                catch { return 0; }
+                if (!Live) return memory;
+                try { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ExplorerKey)) { object v = k != null ? k.GetValue(ValueName) : null; return v is int && (int)v == 1; } }
+                catch { return false; }
             }
         }
 
-        static void WriteCompact(int v)
+        // Записать значение. why — повод (TaskbarRules.MayWrite): при запуске, после перезапуска Проводника и при
+        // любой другой смене настроек не пишется ничего. true — записано.
+        public static bool Write(bool compact, string why)
         {
-            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(ExplorerKey)) k.SetValue("TabletPostureTaskbar", v, Microsoft.Win32.RegistryValueKind.DWord);
-        }
-
-        static string CompactMarker(string dir) { return dir == null ? null : Path.Combine(dir, "compact.txt"); }
-
-        // Компактная панель по режиму (CompactRules.Want): «modern» — включить, «dock» — выключить, «both» — вернуть,
-        // как было до дока. true — значение изменилось и Проводник нужно перезапустить.
-        // Что было до дока, записывается в compact.txt один раз, перед первой переменой, — чтобы потом вернуть именно это.
-        // При «both» оно возвращается, и запись стирается. При выходе дока не трогается ничего: новое значение
-        // применилось бы только после перезапуска Проводника.
-        public static bool CompactFor(string dir, string bar)
-        {
-            string f = CompactMarker(dir);
-            int was = -1;
-            try { if (f != null && File.Exists(f) && !int.TryParse(File.ReadAllText(f).Trim(), out was)) was = 0; } catch { return false; }
-            int now = Compact, want = CompactRules.Want(bar, was);
-            if (bar != "modern" && bar != "dock")
-            {
-                try { if (was >= 0) File.Delete(f); } catch { return false; }
-            }
-            if (want < 0 || want == now) return false;
+            if (!TaskbarRules.MayWrite(why)) return false;
+            writes++;
+            if (!Live) { memory = compact; return true; }
             try
             {
-                if (was < 0 && f != null && (bar == "modern" || bar == "dock")) { Directory.CreateDirectory(dir); File.WriteAllText(f, now.ToString()); }
-                WriteCompact(want);
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(ExplorerKey))
+                    k.SetValue(ValueName, compact ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord);
+                return true;
             }
             catch { return false; }
-            return true;
-        }
-
-        // Вернуть панель задач Windows как по умолчанию (DockWindow.RestoreWindows): TabletPostureTaskbar = 0, запись
-        // compact.txt стирается. true — значение изменилось и Проводник нужно перезапустить.
-        public static bool CompactDefault(string dir)
-        {
-            string f = CompactMarker(dir);
-            try { if (f != null && File.Exists(f)) File.Delete(f); } catch { }
-            if (Compact == 0) return false;
-            try { WriteCompact(0); } catch { return false; }
-            return true;
-        }
-
-        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
-        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-
-        // Настоящий док на экране пользователя (не --demo, --headless, --shot, --record и не проверка): только тогда
-        // пишется компактная панель и перезапускается Проводник. Ставит Program.
-        public static bool Live;
-
-        static System.Diagnostics.Process[] Explorers()
-        {
-            int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
-            return Array.FindAll(System.Diagnostics.Process.GetProcessesByName("explorer"), delegate(System.Diagnostics.Process p) { try { return p.SessionId == session; } catch { return false; } });
-        }
-
-        // Перезапуск Проводника — надёжно, как «taskkill /f /im explorer.exe && start explorer.exe»: бережный выход
-        // (WM_USER + 436) оставлял у людей живой Проводник без панели задач. Проводник с настоящей «Shell_TrayWnd»
-        // завершается силой; её нет (панель пропала) — завершаются все explorer.exe этого сеанса. Потом до 3 секунд ждём,
-        // не поднимет ли Windows оболочку сама (своя панель задач или хоть новый explorer.exe); нет — запускаем explorer.exe.
-        // Работает в фоне; log — что произошло (из фонового потока). Пока стоит хоть одно окно «Shell_TrayWnd» самого дока
-        // (TrayHost.OwnWindow), не делается ничего (ExplorerRules). Окно трея на это время не возвращается (Hold).
-        public static void RestartExplorer(Action<bool> done, Action<string> log)
-        {
-            Action<string> say = delegate(string text) { if (log != null) try { log(text); } catch { } };
-            if (!Live) { say("Проводник не перезапускается: это не настоящий док"); if (done != null) done(false); return; }
-            if (!ExplorerRules.MayAskExit(TrayHost.OwnWindow())) { say("окно трея дока ещё стоит — Проводник не перезапускается"); if (done != null) done(false); return; }
-            TrayHost.Hold(true);
-            new Thread(delegate()
-            {
-                bool ok = false;
-                try
-                {
-                    IntPtr bar = Bar();
-                    uint pid = 0;
-                    if (bar != IntPtr.Zero) GetWindowThreadProcessId(bar, out pid);
-                    var victims = new System.Collections.Generic.List<System.Diagnostics.Process>();
-                    if (pid != 0) victims.Add(System.Diagnostics.Process.GetProcessById((int)pid));
-                    else victims.AddRange(Explorers());
-                    // Какие explorer.exe были до нас: новым считается только тот, которого здесь нет (его подняла Windows)
-                    var old = new System.Collections.Generic.HashSet<int>();
-                    foreach (var p in Explorers()) old.Add(p.Id);
-                    Func<bool> fresh = delegate { foreach (var p in Explorers()) if (!old.Contains(p.Id)) return true; return false; };
-                    foreach (var p in victims)
-                    {
-                        try { p.Kill(); p.WaitForExit(5000); say("Проводник (" + p.Id + ") завершён" + (pid != 0 ? "" : " — у него не было панели задач")); }
-                        catch (Exception e) { say("Проводник (" + p.Id + ") не завершился: " + e.Message); }
-                    }
-                    // Windows обычно поднимает оболочку сама. Ждём до 3 секунд: новый explorer.exe поверх живой оболочки
-                    // лишь открыл бы папку. Проводника не было вовсе — ждать некого, запускаем сразу.
-                    bool start = ExplorerRules.MayStartShell(TrayHost.OwnWindow(), Bar() != IntPtr.Zero, fresh());
-                    for (int n = 0; n < 6 && start && victims.Count > 0; n++)
-                    {
-                        Thread.Sleep(500);
-                        start = ExplorerRules.MayStartShell(TrayHost.OwnWindow(), Bar() != IntPtr.Zero, fresh());
-                    }
-                    if (start)
-                    {
-                        System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
-                        say(victims.Count == 0 ? "Проводника не было — explorer.exe запущен" : "Windows не подняла оболочку за 3 секунды — explorer.exe запущен");
-                    }
-                    else say(TrayHost.OwnWindow() ? "окно трея дока стоит на дороге — explorer.exe не запущен" : "оболочку Windows подняла сама");
-                    ok = true;
-                }
-                catch (Exception e) { say("перезапуск Проводника не удался: " + e.Message); ok = false; }
-                TrayHost.Hold(false);
-                if (done != null) done(ok);
-            }) { IsBackground = true, Name = "dock explorer" }.Start();
-        }
-
-        public static bool Peeking { get { return DateTime.UtcNow < peekUntil; } }
-
-        // Раз в секунду: Проводник любит показывать панель задач сам (после меню «Пуск», смены разрешения, перезапуска)
-        public static void Keep(string dir)
-        {
-            if (!Active) return;
-            if (Peeking) { if (CursorOnTaskbar()) peekUntil = DateTime.UtcNow.AddSeconds(2); return; }
-            Take(dir);
         }
     }
 
-    // Своё место дока на экране: полоса внизу, которую Windows не отдаёт развёрнутым окнам (AppBar, как у панели задач).
-    // Регистрируется, только пока видимый док стоит вместо панели задач (правила — AppBarRules в Habits.cs). Где она
-    // сейчас — записано в файл рядом с настройками: если док упал так, что не успел её отдать, следующий запуск
-    // отдаёт её за него. При выходе, при необработанной ошибке и при завершении сеанса она отдаётся сразу (Program.cs).
+    // ───────── Окна оболочки Windows ─────────
+    // Панель задач, окно оболочки и рабочий стол Проводника — только поиск: своих окон этих классов док не создаёт.
+    static class ShellWindows
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+
+        const string TrayClass = "Shell_TrayWnd";
+        static readonly uint self = (uint)Process.GetCurrentProcess().Id;
+
+        public static uint Self { get { return self; } }
+
+        // Настоящая панель задач Проводника: окно «Shell_TrayWnd» не нашего процесса
+        public static IntPtr Tray()
+        {
+            IntPtr w = IntPtr.Zero;
+            for (int n = 0; n < 8; n++)
+            {
+                w = FindWindowEx(IntPtr.Zero, w, TrayClass, null);
+                if (w == IntPtr.Zero) return IntPtr.Zero;
+                if (Pid(w) != self) return w;
+            }
+            return IntPtr.Zero;
+        }
+
+        public static IntPtr Shell() { try { return GetShellWindow(); } catch { return IntPtr.Zero; } }
+        public static IntPtr Desktop() { try { return FindWindow("Progman", null); } catch { return IntPtr.Zero; } }
+
+        public static uint Pid(IntPtr hwnd)
+        {
+            uint pid = 0;
+            if (hwnd != IntPtr.Zero) try { GetWindowThreadProcessId(hwnd, out pid); } catch { }
+            return pid;
+        }
+
+        // Окно ещё существует
+        public static bool Alive(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try { return IsWindow(hwnd); } catch { return false; }
+        }
+
+        // Имя процесса без .exe; null — такого процесса нет
+        public static string NameOf(uint pid)
+        {
+            if (pid == 0) return null;
+            try { using (Process p = Process.GetProcessById((int)pid)) return p.ProcessName; }
+            catch { return null; }
+        }
+
+        // Номера explorer.exe этого сеанса
+        public static List<int> Explorers()
+        {
+            var list = new List<int>();
+            try
+            {
+                int session;
+                using (Process me = Process.GetCurrentProcess()) session = me.SessionId;
+                foreach (Process p in Process.GetProcessesByName(RestartRules.Explorer))
+                {
+                    try { if (p.SessionId == session) list.Add(p.Id); } catch { }
+                    p.Dispose();
+                }
+            }
+            catch { }
+            return list;
+        }
+    }
+
+    // ───────── Перезапуск Проводника ─────────
+    // Надёжно, как «taskkill /f /pid <оболочка> && start explorer.exe»: бережный выход (WM_USER + 436) оставлял у людей
+    // живой Проводник без панели задач. Завершается только процесс оболочки (RestartRules.Target), потом ждём, не поднимет
+    // ли Windows оболочку сама: 3 секунды, а пока поднимается новый explorer.exe — до 10 (RestartRules.StartAfterWait).
+    // Не подняла — запускаем explorer.exe, если окна оболочки так и нет. Завершить не дали, а Проводник жив — ничего не
+    // запускаем. Перед завершением и перед каждым запуском — снова отметка core.txt: остановил он Проводник ради модов
+    // Windhawk, пока шёл перезапуск, — дальше не трогаем ничего, он запустит его сам.
+    // Работает в своём потоке; log — что произошло (из этого потока). Через 10 секунд в журнал — есть ли панель задач.
+    static class ShellRestart
+    {
+        static readonly object gate = new object();
+        static readonly RestartGate state = new RestartGate();
+        static readonly Stopwatch clock = Stopwatch.StartNew();
+
+        public static bool Running { get { lock (gate) return state.Running; } }
+
+        // Сколько перезапусков начато (RestartGate.Started): сторож панели задач узнаёт по нему и о мгновенном
+        public static int Started { get { lock (gate) return state.Started; } }
+
+        // Отметка core.txt: Проводник остановлен ради модов Windhawk (RestartRules.CoreHolds)
+        static string CoreMarker
+        {
+            get { return Path.Combine(Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dev.txt"), "core"), "explorer-stopped"); }
+        }
+
+        // core.txt остановил Проводник нарочно и сам ещё работает — тогда Проводник не трогаем
+        public static bool CoreHolds()
+        {
+            if (!TaskbarMode.Live) return false;
+            string f;
+            try { f = CoreMarker; } catch { return false; }
+            return CoreHolds(f, DateTime.Now, delegate(int pid) { return ShellWindows.NameOf((uint)pid); }, CoreRunning);
+        }
+
+        // То же по файлу отметки file (проверки дают свой). Читается, не мешая core.txt переписать или стереть её.
+        // Отметка есть, а прочесть её не дали (занята) или она пуста — core.txt как раз её пишет: держит, только пока она
+        // свежая (время файла, RestartRules.CoreBusy) и в этом сеансе запущен Core.exe (coreRunning). Без него отметка
+        // не держит никогда — как и прочитанная (RestartRules.CoreHolds).
+        internal static bool CoreHolds(string file, DateTime now, Func<int, string> nameOf, Func<bool> coreRunning)
+        {
+            string text;
+            try
+            {
+                if (string.IsNullOrEmpty(file) || !File.Exists(file)) return false;
+                using (FileStream s = OpenShared(file))
+                using (var r = new StreamReader(s)) text = r.ReadToEnd();
+            }
+            catch (FileNotFoundException) { return false; }        // стёрли между проверкой и чтением
+            catch (DirectoryNotFoundException) { return false; }
+            catch (IOException) { text = null; }                   // занята: core.txt пишет её прямо сейчас
+            catch (UnauthorizedAccessException) { text = null; }
+            catch { return false; }
+            if (text == null || text.Trim().Length == 0)
+            {
+                // Время файла узнаётся и у занятого. Не узнать — как у старой: не держит.
+                DateTime written;
+                try { written = File.GetLastWriteTime(file); } catch { return false; }
+                if (!RestartRules.CoreBusy(written, now)) return false;
+                try { return coreRunning == null || coreRunning(); } catch { return true; }
+            }
+            try { return RestartRules.CoreHolds(text, now, nameOf); } catch { return false; }
+        }
+
+        // Открыть отметку на чтение так, чтобы core.txt мог в это время переписать (File.WriteAllText) или стереть её
+        internal static FileStream OpenShared(string file)
+        {
+            return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        }
+
+        // Запущен ли core.txt (Core.exe) в этом сеансе. Не узнать — считаем, что да: отметку тогда бережём.
+        static bool CoreRunning()
+        {
+            bool found = false;
+            try
+            {
+                int session;
+                using (Process me = Process.GetCurrentProcess()) session = me.SessionId;
+                foreach (Process p in Process.GetProcessesByName(RestartRules.CoreProcess))
+                {
+                    try { if (p.SessionId == session) found = true; } catch { }
+                    p.Dispose();
+                }
+            }
+            catch { return true; }
+            return found;
+        }
+
+        // core.txt остановил (или как раз останавливает) Проводник ради модов Windhawk, пока шёл перезапуск: дальше не
+        // трогаем ничего — он запустит его сам. text — что сказать в журнал.
+        static bool CoreTook(Action<string> say, string text)
+        {
+            if (!CoreHolds()) return false;
+            say(text);
+            return true;
+        }
+
+        // Можно ли перезапустить сейчас (null — можно), ничего не начиная. gone — панели задач нет уже 15 секунд после
+        // прошлого перезапуска (ShellGoneWatch.Gone): тогда минута тишины не нужна (RestartRules.Refuse).
+        public static string Check(bool gone)
+        {
+            if (!TaskbarMode.Live) return "Проводник перезапускает только настоящий док";
+            bool holds = CoreHolds();
+            lock (gate) return state.Check(clock.ElapsedMilliseconds, holds, gone);
+        }
+
+        // Начать перезапуск. null — начат; иначе — почему нет (пока идёт прежний, второй не начинается).
+        // Поток перезапуска не фоновый, пока Проводник не поднят или не запущен: док закрывают посреди перезапуска
+        // (выход из core.txt) — процесс дождётся, и Проводник не останется завершённым. Проверка через 10 секунд — уже
+        // в фоне: выход дока она не держит.
+        public static string Start(Action<string> log, bool gone)
+        {
+            Action<string> say = delegate(string text) { if (log != null) try { log(text); } catch { } };
+            if (!TaskbarMode.Live) return "Проводник перезапускает только настоящий док";
+            bool holds = CoreHolds();
+            string no;
+            lock (gate) no = state.Begin(clock.ElapsedMilliseconds, holds, gone);
+            if (no != null) { say("Проводник не перезапускается: " + no); return no; }
+            new Thread(delegate()
+            {
+                try { Run(say); }
+                catch (Exception e) { say("перезапуск Проводника не удался: " + e.Message); }
+                finally { lock (gate) state.Done(); }
+                Thread.CurrentThread.IsBackground = true;
+                Thread.Sleep(RestartRules.CheckAfterMs);
+                say(ShellWindows.Tray() != IntPtr.Zero ? "через 10 секунд после перезапуска панель задач Проводника на месте" : "через 10 секунд после перезапуска панели задач Проводника нет");
+            }) { IsBackground = false, Name = "dock explorer" }.Start();
+            return null;
+        }
+
+        static void Run(Action<string> say)
+        {
+            IntPtr tray = ShellWindows.Tray(), shell = ShellWindows.Shell(), desktop = ShellWindows.Desktop();
+            uint target = RestartRules.Target(ShellWindows.Pid(tray), ShellWindows.Pid(shell), ShellWindows.Pid(desktop), ShellWindows.Self, ShellWindows.NameOf);
+            // Окно, по которому нашли процесс оболочки: по нему же видно, жив ли он, если завершить его не дали
+            IntPtr sign = target == 0 ? IntPtr.Zero : ShellWindows.Pid(tray) == target ? tray : ShellWindows.Pid(shell) == target ? shell : desktop;
+            var before = new HashSet<int>(ShellWindows.Explorers());
+            string plan = RestartRules.Plan(target, before.Count > 0);
+            const string CoreStarts = "Проводник как раз остановил core.txt ради модов Windhawk — он запустит его сам";
+            if (plan == "start")
+            {
+                if (CoreTook(say, "explorer.exe не запущен: " + CoreStarts)) return;
+                StartExplorer();
+                say("ни оболочки, ни explorer.exe не было — explorer.exe запущен");
+                return;
+            }
+            if (plan == "kill")
+            {
+                if (CoreTook(say, "Проводник (" + target + ") не завершён: core.txt как раз останавливает его ради модов Windhawk и сам запустит снова")) return;
+                bool killed = false;
+                string why = null;
+                try
+                {
+                    using (Process p = Process.GetProcessById((int)target))
+                    {
+                        // Пока шли проверки, Проводник мог выйти, а его номер — достаться другому процессу: того не трогаем
+                        if (!string.Equals(p.ProcessName, RestartRules.Explorer, StringComparison.OrdinalIgnoreCase)) why = "процесс уже не explorer.exe";
+                        else
+                        {
+                            p.Kill();
+                            killed = true;
+                            try { p.WaitForExit(5000); } catch { }
+                        }
+                    }
+                }
+                catch (Exception e) { why = e.Message; }
+                // Завершить не дали (Проводник запущен от имени администратора, мешает защита) или он как раз вышел сам
+                // (упал, его завершил core.txt). Жив ли он — не открывая процесс (его и открыть не дадут): по списку
+                // процессов Windows и по его окну, до 2 секунд (RestartRules.AfterKill). Жив — оболочка на месте: второй
+                // explorer.exe лишь открыл бы окно папки. Значение панели задач, если его меняли, в реестре уже есть и
+                // применится после следующего перезапуска Проводника или входа в Windows.
+                string after = RestartRules.AfterKill(killed,
+                    delegate { return RestartRules.StillShell(ShellWindows.NameOf(target), ShellWindows.Alive(sign)); },
+                    delegate(int ms) { Thread.Sleep(ms); });
+                if (after == "alive")
+                {
+                    say("Проводник (" + target + ") завершить не удалось: " + why + " — он работает дальше, второй explorer.exe не запускается. "
+                        + "Если меняли вид панели задач, он применится после следующего перезапуска Проводника или входа в Windows");
+                    return;
+                }
+                say(after == "killed" ? "Проводник (" + target + ") завершён" : "Проводник (" + target + ") вышел сам");
+            }
+            else say("explorer.exe запущен, а окон оболочки нет — ждём её до 3 секунд (до 10, пока поднимается новый explorer.exe)");
+            // Windows обычно поднимает оболочку сама. Рано кончает ожидание только вернувшаяся оболочка; новый explorer.exe
+            // без неё лишь продлевает его (RestartRules.StartAfterWait): он мог упасть или оказаться окном папки.
+            Func<bool> back = delegate
+            {
+                IntPtr now = ShellWindows.Tray();
+                return plan == "kill" ? now != IntPtr.Zero && now != tray : now != IntPtr.Zero || ShellWindows.Shell() != IntPtr.Zero;
+            };
+            Func<bool> fresh = delegate
+            {
+                foreach (int id in ShellWindows.Explorers()) if (!before.Contains(id)) return true;
+                return false;
+            };
+            Stopwatch waited = Stopwatch.StartNew();
+            string end = RestartRules.WaitShell(back, fresh, delegate { return waited.ElapsedMilliseconds; }, delegate(int ms) { Thread.Sleep(ms); });
+            if (end == "back") { say("оболочку Windows подняла сама"); return; }
+            long secs = (waited.ElapsedMilliseconds + 500) / 1000;
+            // Окно оболочки есть (не того, кого завершили), а панели задач нет: Проводник жив и, может быть, ещё поднимает
+            // её — новый explorer.exe лишь открыл бы окно папки. Не поднимет — через 15 секунд будет окно «Панель задач пропала».
+            IntPtr up = ShellWindows.Shell();
+            string last = RestartRules.FinalStart(up != IntPtr.Zero, ShellWindows.Pid(up), target, CoreHolds());
+            if (last == "skip")
+            {
+                say("за " + secs + " с панель задач не появилась, но окно оболочки Windows есть — explorer.exe не запускается");
+                return;
+            }
+            if (last == "core") { say("explorer.exe не запущен: " + CoreStarts); return; }
+            StartExplorer();
+            say("Windows не подняла оболочку за " + secs + " с — explorer.exe запущен");
+        }
+
+        static void StartExplorer()
+        {
+            string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            using (Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false })) { }
+        }
+    }
+
+    // ───────── Своё место дока внизу экрана ─────────
+    // Полоса внизу, которую Windows не отдаёт развёрнутым окнам (AppBar, как у панели задач), — только у видимого дока
+    // в виде «Док» (AppBarRules.Wanted; в 0.8 его нет). Где Windows её поставит относительно панели задач, решает она сама.
+    // Где она — в файле appbar.txt рядом с настройками: если док упал, не успев её отдать, следующий запуск отдаёт её
+    // за него (Recover). При выходе, при необработанной ошибке и при завершении сеанса она отдаётся сразу (Program.cs).
     static class AppBar
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -311,7 +377,7 @@ namespace DevTxt.DockApp
         static IntPtr owner;
         static bool registered, dirty = true;
         static PxRect band, monitorWas;
-        static int heightWas, reservedWas;
+        static int heightWas;
         static string markerDir;
 
         public static bool Registered { get { return registered; } }
@@ -331,17 +397,14 @@ namespace DevTxt.DockApp
         public static void Lost() { lock (gate) { registered = false; dirty = true; } }
 
         // Привести к нужному: want — занимать ли место, monitor — главный монитор, height — высота дока в покое (точки
-        // экрана), reserved — сколько внизу монитора ещё держит спрятанная панель задач без автоскрытия (AppBarRules.Reserved).
-        // Занимается только недостающее (AppBarRules.Missing): док стоит у самого низа, поверх места панели.
-        // true — полоса появилась, ушла или сдвинулась: док ставится заново. Одно и то же второй раз Windows не передаётся.
-        public static bool Sync(IntPtr hwnd, string dir, bool want, PxRect monitor, int height, int reserved)
+        // экрана). true — полоса появилась, ушла или сдвинулась: док ставится заново. Одно и то же второй раз не передаётся.
+        public static bool Sync(IntPtr hwnd, string dir, bool want, PxRect monitor, int height)
         {
             lock (gate)
             {
-                height = AppBarRules.Missing(height, reserved);
                 if (!want || hwnd == IntPtr.Zero || height <= 0) return RemoveLocked();
                 if (registered && owner != hwnd) RemoveLocked();
-                if (registered && !dirty && height == heightWas && reserved == reservedWas && monitor.Same(monitorWas)) return false;
+                if (registered && !dirty && height == heightWas && monitor.Same(monitorWas)) return false;
                 bool fresh = !registered;
                 if (fresh)
                 {
@@ -353,8 +416,8 @@ namespace DevTxt.DockApp
                     try { string f = Marker(dir); if (f != null) { Directory.CreateDirectory(dir); File.WriteAllText(f, hwnd.ToInt64().ToString()); } } catch { }
                 }
                 dirty = false;
-                heightWas = height; reservedWas = reserved; monitorWas = monitor;
-                PxRect ask = AppBarRules.Ask(monitor, height, reserved);
+                heightWas = height; monitorWas = monitor;
+                PxRect ask = AppBarRules.Propose(monitor, height);
                 APPBARDATA q = Data(hwnd);
                 q.L = ask.L; q.T = ask.T; q.R = ask.R; q.B = ask.B;
                 SHAppBarMessage(ABM_QUERYPOS, ref q);
@@ -418,337 +481,43 @@ namespace DevTxt.DockApp
         }
     }
 
-    // Рабочая область главного монитора без пустой полосы внизу, пока стоит верхняя полоса (правила — StripRules в
-    // Habits.cs). Проводнику ничего не посылается: рабочая область ставится самой Windows (SPI_SETWORKAREA без
-    // рассылки), о перемене программам — кроме Проводника — сообщается без ожидания (SendNotifyMessage), развёрнутые окна
-    // подгоняются (SWP_ASYNCWINDOWPOS). Проводник, посчитав её заново
-    // (полосы на краях сдвинулись), сам ставит свою — Keep опускает её снова. Release возвращает прежнюю; если
-    // Проводник уже поставил свою, не трогает ничего.
-    static class WorkArea
+    // ───────── Сочетания с кнопкой Windows ─────────
+    // Нажать сочетание от имени человека: Win+A — быстрые настройки, Win+N — уведомления и календарь, Win+W — виджеты.
+    // Перехватчика клавиатуры у дока нет: кнопка Windows, «Пуск» и Alt+Tab остаются у Windows и модов Windhawk (core.txt).
+    static class WinChord
     {
-        [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
-        [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(uint action, uint param, ref RECT r, uint winIni);
-        [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
-
-        const uint SPI_SETWORKAREA = 0x2F, WM_SETTINGCHANGE = 0x1A;
-        static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
-
-        static readonly object gate = new object();
-        static bool claimed;
-        static PxRect ours, before;
-        static readonly System.Collections.Generic.List<DateTime> claims = new System.Collections.Generic.List<DateTime>();
-
-        public static bool Claimed { get { return claimed; } }
-        public static PxRect Ours { get { return ours; } }
-
-        static bool Set(PxRect r, PxRect from)
-        {
-            var rc = new RECT { L = r.L, T = r.T, R = r.R, B = r.B };
-            bool ok;
-            try { ok = SystemParametersInfo(SPI_SETWORKAREA, 0, ref rc, 0); } catch { ok = false; }
-            if (ok) { Notify(); Refit(from, r); }
-            return ok;
-        }
-
-        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
-        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
-        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
-        const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
-
-        // Развёрнутые окна — под новую рабочую область (StripRules.Refit), без ожидания: зависшее окно не задержит док
-        static void Refit(PxRect from, PxRect to)
-        {
-            try
-            {
-                EnumWindows(delegate(IntPtr h, IntPtr l)
-                {
-                    RECT wr;
-                    if (!IsWindowVisible(h) || !IsZoomed(h) || !GetWindowRect(h, out wr)) return true;
-                    PxRect? fit = StripRules.Refit(new PxRect(wr.L, wr.T, wr.R, wr.B), from, to);
-                    if (fit.HasValue) SetWindowPos(h, IntPtr.Zero, fit.Value.L, fit.Value.T, fit.Value.Width, fit.Value.Height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch { }
-        }
-
-        delegate bool EnumProc(IntPtr hwnd, IntPtr l);
-        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
-        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
-        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-
-        // Программам — что рабочая область сменилась, без ожидания. Проводнику — нет: на это сообщение он считает её
-        // заново и тут же возвращает пустую полосу (проверено вживую).
-        static void Notify()
-        {
-            uint shell = 0;
-            IntPtr bar = TrayHost.ExplorerTray();
-            if (bar != IntPtr.Zero) GetWindowThreadProcessId(bar, out shell);
-            try
-            {
-                EnumWindows(delegate(IntPtr h, IntPtr l)
-                {
-                    uint pid;
-                    GetWindowThreadProcessId(h, out pid);
-                    if (pid != shell || shell == 0) SendNotifyMessage(h, WM_SETTINGCHANGE, new IntPtr(SPI_SETWORKAREA), IntPtr.Zero);
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch { }
-        }
-
-        // Раз в секунду и после перемен (DockWindow): want — StripRules.Wanted. true — рабочая область изменилась.
-        public static bool Keep(bool want) { return Keep(want, 0); }
-
-        static int kept;
-
-        // keep — сколько точек внизу оставить своей полосе («Панель», StripRules.Claim с keep); 0 — до самого низа
-        public static bool Keep(bool want, int keep)
-        {
-            if (!want) return Release();
-            keep = Math.Max(0, keep);
-            if (claimed && keep != kept) Release();   // сменился вид: сначала прежняя рабочая область Проводника, от неё — новая
-            lock (gate)
-            {
-                PxRect mon, work;
-                if (!Win.PrimaryMonitor(out mon) || !Win.PrimaryWork(out work)) return false;
-                kept = keep;
-                if (claimed && work.Same(ours)) return false;
-                // Где окно панели Проводника — прямо у Windows, без сообщений: SHAppBarMessage из дока идёт через его же
-                // окно трея и вживую иногда отвечал пустым местом (0,0,0,0)
-                IntPtr tray = TrayHost.ExplorerTray();
-                RECT wr;
-                if (tray == IntPtr.Zero || !GetWindowRect(tray, out wr)) return false;
-                PxRect bar = new PxRect(wr.L, wr.T, wr.R, wr.B);
-                PxRect target = StripRules.Claim(mon, work, bar, keep);
-                if (target.Same(work)) return false;
-                DateTime now = DateTime.UtcNow;
-                claims.RemoveAll(delegate(DateTime t) { return (now - t).TotalMilliseconds > StripRules.ClaimWindowMs; });
-                if (!StripRules.MayClaim(claims.Count)) return false;
-                if (!Set(target, work)) return false;
-                claims.Add(now);
-                before = work;   // то, что поставил Проводник: его и вернуть
-                ours = target;
-                claimed = true;
-                return true;
-            }
-        }
-
-        // Вернуть рабочую область, какой её поставил Проводник. Зовётся и из чужого потока (выход, ошибка), под замком.
-        public static bool Release()
-        {
-            lock (gate)
-            {
-                if (!claimed) return false;
-                claimed = false;
-                claims.Clear();
-                PxRect now;
-                if (!Win.PrimaryWork(out now)) return false;
-                PxRect? back = StripRules.Restore(true, now, ours, before);
-                return back.HasValue && Set(back.Value, now);
-            }
-        }
-    }
-
-    // Кнопка Windows открывает меню приложений дока вместо «Пуска». Сочетания с ней (Win+E, Win+D, Win+L…) работают как
-    // обычно: перехватывается только одиночное нажатие — и Win+1…9, которые ведут к закреплённому в доке приложению
-    // (как у панели задач Windows). Перехватчик живёт в своём потоке и делает самое малое.
-    static class WinKey
-    {
-        delegate IntPtr Proc(int code, IntPtr w, IntPtr l);
-        [StructLayout(LayoutKind.Sequential)]
-        struct MSG { public IntPtr Hwnd; public uint Message; public IntPtr W, L; public uint Time; public int X, Y; }
         [StructLayout(LayoutKind.Sequential)]
         struct KEYBDINPUT { public ushort Vk, Scan; public uint Flags, Time; public IntPtr Extra; }
         [StructLayout(LayoutKind.Explicit, Size = 40)]   // как в Windows для 64 бит: поле типа и самый большой вариант (мышь)
         struct INPUT { [FieldOffset(0)] public uint Type; [FieldOffset(8)] public KEYBDINPUT Key; }
-
-        [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, Proc proc, IntPtr module, uint thread);
-        [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
-        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
-        [DllImport("user32.dll")] static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
-        [DllImport("user32.dll")] static extern bool PostThreadMessage(uint thread, uint msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
-        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
 
-        const int WH_KEYBOARD_LL = 13, WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_QUIT = 0x12, WM_APP = 0x8000;
-        const int LWin = 0x5B, RWin = 0x5C, Mask = 0xE8;   // 0xE8 — клавиши с таким кодом не существует
-        static readonly IntPtr Ours = new IntPtr(0x444F434B);   // пометка «это нажатие послали мы сами»
-
-        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
-
-        static readonly object gate = new object();
-        static readonly Proc proc = Callback;
-        static Thread thread;
-        static uint threadId;
-        static volatile IntPtr handle;
-        static volatile bool enabled;   // false — перехватчик ещё стоит (его поток заканчивает работу), но уже ничего не делает
-        static Dispatcher ui;
-        static Action pressed;
-        static Action<int> digitPressed;
-        static bool winDown, other;
-        static int digit;               // цифра, нажатие которой мы забрали у Windows (0 — никакой): её отпускание тоже наше
-        static volatile bool menuOn, digitsOn;
-        static readonly int[] mouseButtons = { 1, 2, 4, 5, 6 };   // левая, правая, средняя и две боковые кнопки мыши
-
-        // Впереди игра или видео на весь экран (так решил док): Win+цифра остаётся игре и Windows, док её не забирает
-        public static volatile bool Game;
-
-        public static bool Installed { get { return enabled && handle != IntPtr.Zero; } }
-        public static bool Digits { get { return Installed && digitsOn; } }
-
-        // menu — одиночное нажатие открывает меню дока; digits — Win+1…9 ведут к закреплённым в доке.
-        // Перехватчик стоит, пока нужно хоть одно из двух.
-        public static void Sync(bool menu, bool digits, Dispatcher dispatcher, Action onPress, Action<int> onDigit)
-        {
-            ui = dispatcher; pressed = onPress; digitPressed = onDigit;
-            menuOn = menu; digitsOn = digits;
-            if (menu || digits) Start(); else Stop();
-        }
-
-        static void Start()
-        {
-            lock (gate)
-            {
-                if (thread != null) return;
-                try { System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(WinKey).GetMethod("Callback", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).MethodHandle); } catch { }
-                var ready = new ManualResetEvent(false);
-                uint id = 0;
-                thread = new Thread(delegate()
-                {
-                    id = GetCurrentThreadId();
-                    // Свой перехватчик поток помнит сам: пока он заканчивает работу, уже может стоять перехватчик нового потока
-                    IntPtr mine = SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(null), 0);
-                    handle = mine;
-                    ready.Set();
-                    if (mine == IntPtr.Zero) return;
-                    MSG msg;
-                    while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
-                    {
-                        if (msg.Message != WM_APP) continue;
-                        // Свежий перехватчик раньше, чем снят старый: Windows молча снимает медленные перехватчики
-                        IntPtr fresh = SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(null), 0);
-                        if (fresh == IntPtr.Zero) continue;
-                        IntPtr old = mine;
-                        bool current = handle == old;
-                        mine = fresh;
-                        if (current) handle = fresh;
-                        UnhookWindowsHookEx(old);
-                    }
-                    UnhookWindowsHookEx(mine);
-                    if (handle == mine) handle = IntPtr.Zero;
-                }) { IsBackground = true, Name = "dock winkey", Priority = ThreadPriority.Highest };
-                thread.Start();
-                ready.WaitOne(2000);
-                threadId = id;
-                winDown = false;
-                enabled = true;
-            }
-        }
-
-        public static void Refresh()
-        {
-            lock (gate) if (thread != null && handle != IntPtr.Zero && !winDown) PostThreadMessage(threadId, WM_APP, IntPtr.Zero, IntPtr.Zero);
-        }
-
-        // Не ждёт: потоку перехватчика уходит просьба закончить, и он снимает перехватчик сам, в фоне.
-        // Окно дока при этом не замирает (раньше здесь ждали до секунды). С этой же строки перехватчик ничего не делает.
-        public static void Stop()
-        {
-            lock (gate)
-            {
-                enabled = false;
-                if (thread == null) return;
-                if (threadId != 0) PostThreadMessage(threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-                thread = null;
-                threadId = 0;
-                winDown = false;
-                digit = 0;
-            }
-        }
+        const int LWin = 0x5B, Shift = 0x10;
 
         static INPUT Key(int vk, bool up)
         {
             var i = new INPUT { Type = 1 };
-            i.Key.Vk = (ushort)vk; i.Key.Extra = Ours; i.Key.Flags = up ? 2u : 0u;
-            if (vk == LWin || vk == RWin) i.Key.Flags |= 1;   // KEYEVENTF_EXTENDEDKEY
+            i.Key.Vk = (ushort)vk; i.Key.Flags = up ? 2u : 0u;
+            if (vk == LWin || Extended(vk)) i.Key.Flags |= 1;   // KEYEVENTF_EXTENDEDKEY
             return i;
         }
 
-        // Нажать сочетание с кнопкой Windows от имени человека: Win+A — быстрые настройки, Win+N — уведомления и календарь.
-        // Нажатия помечены как свои: перехватчик выше их пропускает.
-        public static void Chord(int vk)
-        {
-            try { SendInput(4, new INPUT[] { Key(LWin, false), Key(vk, false), Key(vk, true), Key(LWin, true) }, Marshal.SizeOf(typeof(INPUT))); } catch { }
-        }
+        // Стрелки, Home, End, Page Up/Down, Insert, Delete — «расширенные» клавиши: без этого флага Windows приняла бы
+        // их за цифровую клавиатуру
+        static bool Extended(int vk) { return vk >= 0x21 && vk <= 0x28 || vk == 0x2D || vk == 0x2E; }
 
-        // Кнопки мыши, пока держат Windows: перехватчика мыши у дока нет, поэтому спрашиваем у Windows,
-        // нажимали ли их с прошлого вопроса. forget — только сбросить то, что накопилось раньше.
-        static bool MouseUsed(bool forget)
-        {
-            bool used = false;
-            foreach (int b in mouseButtons)
-            {
-                short s = GetAsyncKeyState(b);
-                if (!forget && (s & 0x8001) != 0) used = true;
-            }
-            return used;
-        }
+        public static void Press(int vk) { Press(vk, false); }
 
-        static bool Held(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
-
-        static IntPtr Callback(int code, IntPtr w, IntPtr l)
+        // Win+vk, с shift — Win+Shift+vk (меню «Окно» верхней полосы: Win+Shift+→ — на другой монитор)
+        public static void Press(int vk, bool shift)
         {
-            try
-            {
-                if (enabled && code == 0 && Marshal.ReadIntPtr(l, 16) != Ours)
-                {
-                    int vk = Marshal.ReadInt32(l, 0) & 0xFF, m = w.ToInt32();
-                    bool down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
-                    bool win = vk == LWin || vk == RWin;
-                    if (win && down) { if (!winDown) { winDown = true; other = false; MouseUsed(true); } }
-                    else if (down)
-                    {
-                        if (winDown)
-                        {
-                            other = true;
-                            // Win+цифра: до Windows цифра не доходит — двойного действия нет (её панель задач спрятана, но
-                            // сочетание всё равно слушает). Чтобы отпускание кнопки Windows не открыло «Пуск», Windows видит
-                            // вместо цифры несуществующую клавишу. Повтор клавиши, пока её держат, — не новое нажатие.
-                            int index = digitsOn && !Game ? WinDigit.Index(vk, Held(0x10), Held(0x11), Held(0x12)) : -1;
-                            if (index >= 0)
-                            {
-                                if (digit != vk)
-                                {
-                                    digit = vk;
-                                    SendInput(2, new INPUT[] { Key(Mask, false), Key(Mask, true) }, Marshal.SizeOf(typeof(INPUT)));
-                                    Action<int> act = digitPressed;
-                                    if (ui != null && act != null) ui.BeginInvoke(DispatcherPriority.Send, act, index);
-                                }
-                                return new IntPtr(1);
-                            }
-                        }
-                    }
-                    else if (!win && digit != 0 && vk == digit) { digit = 0; return new IntPtr(1); }   // отпустили забранную цифру
-                    else if (win && winDown)
-                    {
-                        winDown = false;
-                        if (!other && menuOn)
-                        {
-                            // Одиночное нажатие: перед отпусканием — несуществующая клавиша, тогда Windows считает,
-                            // что кнопку нажимали «с чем-то», и «Пуск» не открывает. Само отпускание посылаем от себя.
-                            // Win + щелчок или перетаскивание мышью — тоже не одиночное: «Пуск» не открываем, но и своё меню тоже.
-                            bool mouse = MouseUsed(false);
-                            SendInput(3, new INPUT[] { Key(Mask, false), Key(Mask, true), Key(vk, true) }, Marshal.SizeOf(typeof(INPUT)));
-                            if (!mouse && ui != null && pressed != null) ui.BeginInvoke(DispatcherPriority.Send, pressed);
-                            return new IntPtr(1);
-                        }
-                    }
-                }
-            }
-            catch { }
-            return CallNextHookEx(IntPtr.Zero, code, w, l);
+            var keys = new List<INPUT> { Key(LWin, false) };
+            if (shift) keys.Add(Key(Shift, false));
+            keys.Add(Key(vk, false));
+            keys.Add(Key(vk, true));
+            if (shift) keys.Add(Key(Shift, true));
+            keys.Add(Key(LWin, true));
+            try { SendInput((uint)keys.Count, keys.ToArray(), Marshal.SizeOf(typeof(INPUT))); } catch { }
         }
     }
 }
